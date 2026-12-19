@@ -1,5 +1,7 @@
 # Quota Edge
 
+Mac 用户请查看 [macOS 预览版安装与使用说明](macos/README.md)。以下内容适用于 Windows 正式版。
+
 把 Codex 剩余周额度放到 Windows 屏幕边缘。一根透明进度条，一个百分比，鼠标移上去就能看见下次重置时间。
 
 [下载 Windows x64 安装包](https://github.com/zaixsen/QuotaEdge/releases/latest) · [MIT 许可](LICENSE) · [官方用量页](https://chatgpt.com/codex/settings/usage)

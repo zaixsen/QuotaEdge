@@ -18,7 +18,7 @@ for arch in arm64 x86_64; do
 done
 bin="$app/Contents/MacOS/QuotaEdge"
 lipo -create dist/edge-arm64 dist/edge-x86_64 -output "$bin"
-lipo -verify_arch arm64 x86_64 "$bin"
+lipo "$bin" -verify_arch arm64 x86_64
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict --verbose "$app"
