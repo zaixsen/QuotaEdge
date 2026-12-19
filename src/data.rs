@@ -1,7 +1,6 @@
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Write},
-    os::windows::process::CommandExt,
     process::{Command, Stdio},
     sync::mpsc,
     thread,
@@ -78,6 +77,7 @@ fn protocol(mut input: impl Write, output: impl std::io::Read) -> Option<Usage> 
         .ok()?;
     parse(receive(2)?)
 }
+#[cfg(windows)]
 pub fn executable() -> Option<std::path::PathBuf> {
     std::env::var_os("QUOTA_EDGE_CODEX")
         .map(std::path::PathBuf::from)
@@ -100,11 +100,48 @@ pub fn executable() -> Option<std::path::PathBuf> {
         })
         .filter(|exe| exe.is_absolute() && exe.is_file())
 }
+#[cfg(target_os = "macos")]
+pub fn executable() -> Option<std::path::PathBuf> {
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+    let runnable = |p: &PathBuf| {
+        p.is_absolute()
+            && p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if let Some(path) = std::env::var_os("QUOTA_EDGE_CODEX") {
+        return Some(PathBuf::from(path)).filter(runnable);
+    }
+    let mut candidates = vec![
+        PathBuf::from("/Applications/Codex.app/Contents/Resources/codex"),
+        PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex"),
+        PathBuf::from("/opt/homebrew/bin/codex"),
+        PathBuf::from("/usr/local/bin/codex"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        candidates.push(home.join("Applications/Codex.app/Contents/Resources/codex"));
+        candidates.push(home.join(".local/bin/codex"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|d| d.join("codex")));
+    }
+    candidates.into_iter().find(runnable)
+}
 pub fn read() -> Option<Usage> {
     let exe = executable()?;
-    let mut child = Command::new(exe)
-        .args(["app-server", "--stdio"])
-        .creation_flags(0x08000000)
+    let mut command = Command::new(exe);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+    #[cfg(target_os = "macos")]
+    command.current_dir("/").env(
+        "PATH",
+        format!(
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}",
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
+    let mut child = command
+        .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

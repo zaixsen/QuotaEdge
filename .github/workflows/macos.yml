@@ -1,0 +1,33 @@
+name: macOS preview
+on:
+  push:
+    branches: [feature/macos-preview]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  universal:
+    runs-on: macos-15
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Rust targets
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          swiftc --version
+      - name: Test shared logic
+        run: cargo test --locked
+      - name: Build both architectures and verify bundle
+        run: bash build.sh
+      - name: Exercise AppKit with a simulated Codex CLI
+        run: python3 test.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quota-edge-macos
+          path: |
+            macos/dist/QuotaEdge-macOS-Universal.zip
+            macos/dist/SHA256SUMS.txt
+          if-no-files-found: error

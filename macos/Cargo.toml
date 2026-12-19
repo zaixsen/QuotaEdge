@@ -1,0 +1,16 @@
+[package]
+name = "quota-edge-mac"
+edition = "2021"
+version = "1.2.0-beta.1"
+publish = false
+
+[lib]
+path = "core.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
