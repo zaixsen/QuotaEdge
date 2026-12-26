@@ -1,6 +1,8 @@
 //! Local quota trends. Token totals are a separate series, never a conversion factor.
 use super::*;
 use std::{collections::BTreeMap, fmt::Write, fs, path::PathBuf};
+#[cfg(test)]
+mod backtest;
 mod cards;
 mod model;
 pub use cards::{plan, Plan};
@@ -125,11 +127,24 @@ pub struct Report {
     pub budget: i64,
     pub days: usize,
     pub demand: Option<f64>,
+    pub light: Option<f64>,
+    pub heavy: Option<f64>,
+    pub next_six: Option<[f64; 3]>,
+    // A real warning requires two readings. Model-only reports are also used in offline replay.
+    risk_since: Option<i64>,
     pub exhaust: Option<i64>,
     pub peak_hour: Option<i64>,
     pub warning: bool,
     pub saved: bool,
     event: Option<Pending>,
+}
+impl Report {
+    // Repeated refreshes (including a token reweighting of the same reading)
+    // cannot turn a single spike into an alert. No persisted account state.
+    fn confirm_risk(&mut self, at: i64, prior: Option<i64>) {
+        self.risk_since = self.warning.then_some(prior.unwrap_or(at));
+        self.warning = self.risk_since.is_some_and(|since| at - since >= 300);
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Boundary {
@@ -190,6 +205,57 @@ fn wall(at: i64) -> i64 {
     }
     (((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64) / 10_000_000 - 11644473600
 }
+#[derive(Debug, Clone, Copy)]
+pub struct ClosingPlan {
+    pub today: i64,
+    pub reserve: i64,
+    pub deadline: i64,
+    pub tomorrow: bool,
+    pub extra: bool,
+    pub by: bool,
+}
+pub fn closing_plan(u: &Usage, at: i64) -> Option<ClosingPlan> {
+    if stale(u)
+        || !u.has_week
+        || u.pct <= 0
+        || u.reset <= at
+        || redeem::ticket(u, at).is_some()
+        || plan(u, at).is_some()
+    {
+        return None;
+    }
+    closing_at(u, at, watch::full_before(at, u.reset))
+}
+fn closing_at(u: &Usage, at: i64, extra: Option<(i64, bool)>) -> Option<ClosingPlan> {
+    let (deadline, by) = extra.unwrap_or((u.reset, false));
+    let now_local = wall(at);
+    let end = wall(deadline);
+    let today = now_local / DAY;
+    if deadline <= at || end / DAY > today + 1 {
+        return None;
+    }
+    let tomorrow = end / DAY > today;
+    let reserve = if tomorrow {
+        let seconds = end % DAY;
+        model::reserve(&u.report, today, seconds)
+            .unwrap_or_else(|| {
+                // Without comparable mornings, prorate by the actual time left.
+                (u.pct as f64 * seconds as f64 / (DAY - now_local % DAY + seconds) as f64).round()
+                    as i64
+            })
+            .clamp(0, u.pct)
+    } else {
+        0
+    };
+    Some(ClosingPlan {
+        today: u.pct - reserve,
+        reserve,
+        deadline,
+        tomorrow,
+        extra: extra.is_some(),
+        by,
+    })
+}
 pub fn advice(u: &Usage) -> String {
     let r = &u.report;
     let at = now();
@@ -198,29 +264,41 @@ pub fn advice(u: &Usage) -> String {
     if let Some(p) = plan(u, at) {
         return p.guide(at).2;
     }
-    if gap <= cards::GUARD && r.exhaust.is_none() && u.pct > 0 {
-        return "周额度即将自然恢复。".into();
+    if !u.has_week || gap <= 0 {
+        return "等待新的周额度数据。".into();
     }
-    if r.warning && r.confidence == Confidence::Low && u.pct > 0 {
-        return "部分时段缺少记录，建议留出一些余量。".into();
+    if gap <= cards::GUARD && r.demand.is_some_and(|n| n < u.pct as f64) && u.pct > 0 {
+        return "周额度即将自然恢复。".into();
     }
     if r.warning || u.pct == 0 {
         if super::watch::upcoming(u.reset) {
-            return "已有额外重置预告，使用卡前先核对到账情况。".into();
+            return "已有重置预告，用卡前先核对到账情况。".into();
         }
         if card.count.unwrap_or(0) > 0 {
             return "额度可能不够，接近用完时再考虑重置卡。".into();
         }
         return "额度偏紧，建议把大任务分到下一周期。".into();
     }
+    if r.demand.is_some() && r.confidence == Confidence::Low {
+        return if r.hour.is_some_and(|n| n >= 10) {
+            "近一小时用量较大，暂难判断整周是否够用。"
+        } else {
+            "可比记录有限，暂不判断是否够用。"
+        }
+        .into();
+    }
+    if let Some(need) = r.demand {
+        let spare = u.pct as f64 - need;
+        return if spare < 0. {
+            "按平常节奏余量偏紧，留意后续变化。".into()
+        } else if r.heavy.is_some_and(|n| n > u.pct as f64) {
+            "按平常节奏够用，持续高强度时可能不足。".into()
+        } else {
+            format!("按平常节奏，周重置前预计还剩约 {:.0}%。", spare)
+        };
+    }
     if r.hour.is_some_and(|n| n >= 10) {
         return "近一小时消耗较快，留意剩余预算。".into();
-    }
-    if r.demand.is_some() && r.confidence == Confidence::Low {
-        return "用量记录不完整，建议为之后的任务预留额度。".into();
-    }
-    if let Some(h) = r.peak_hour {
-        return format!("你常在 {h:02} 点左右集中使用，建议预留额度。");
     }
     if !history() {
         return "已暂停本机记录，恢复后从当前额度重新计算。".into();
@@ -246,20 +324,29 @@ pub fn state(u: &Usage) -> &'static str {
     if let Some(p) = plan(u, now()) {
         return p.guide(now()).0;
     }
+    if !u.has_week || u.reset <= now() {
+        return "待刷新";
+    }
     if u.pct == 0 {
         return "已用完";
+    }
+    if u.report.demand.is_some() && u.report.confidence == Confidence::Low {
+        return "样本偏少";
     }
     if u.report.warning {
         return "可能不足";
     }
-    if u.report.demand.is_some() && u.report.confidence == Confidence::Low {
-        return "仅供参考";
-    }
     if let Some(need) = u.report.demand {
-        if need < u.pct as f64 * 0.72 {
-            return "充裕";
+        if need > u.pct as f64 {
+            return "余量偏紧";
         }
-        return "平稳";
+        if u.report.heavy.is_some_and(|n| n > u.pct as f64) {
+            return "高强度偏紧";
+        }
+        if need < u.pct as f64 * 0.72 {
+            return "余量充足";
+        }
+        return "平常够用";
     }
     if u.pct <= 10 && u.reset - now() > DAY {
         return "偏紧";
@@ -287,10 +374,16 @@ pub fn mood(u: &Usage) -> u8 {
     if matches!(plan(u, now()), Some(Plan::Pace { .. })) {
         return if u.pct > 20 { 0 } else { 1 };
     }
+    if closing_plan(u, now()).is_some_and(|p| p.today > 0) {
+        return if u.pct > 20 { 0 } else { 1 };
+    }
     if u.pct == 0 {
         return 2;
     }
     if let Some(need) = u.report.demand {
+        if u.report.confidence == Confidence::Low {
+            return 1;
+        }
         return if u.report.warning {
             2
         } else if need > 0.72 * u.pct as f64 {
@@ -329,6 +422,11 @@ pub fn take_alert(u: &mut Usage) -> Option<(Pending, &'static str, String)> {
         return None;
     }
     let (key, title, body) = alert_at(u, now())?;
+    if (key.starts_with("risk-") || key.starts_with("fast-"))
+        && closing_plan(u, now()).is_some_and(|p| p.today > 0 && p.extra)
+    {
+        return None;
+    }
     (pending.key == key).then_some((pending, title, body))
 }
 fn alert(u: &Usage) -> Option<(String, &'static str, String)> {
@@ -355,7 +453,7 @@ fn alert_at(u: &Usage, at: i64) -> Option<(String, &'static str, String)> {
         return None;
     }
     let day = iso(at);
-    if u.report.warning && u.report.confidence != Confidence::Low && gap > 6 * 3600 {
+    if u.report.warning && u.report.confidence != Confidence::Low && gap > cards::GUARD {
         return Some((
             format!("risk-{day}"),
             "周额度可能不够用",
@@ -396,17 +494,26 @@ pub fn update(u: &mut Usage, append: bool) {
     let at = u.updated;
     let mut tokens = u.report.tokens.take();
     let mut gap = append && INTERRUPTED.swap(false, Relaxed);
+    let mut prior_risk = None;
     if append {
         if let Some(old) = DATA.lock().unwrap().as_ref() {
             if old.profile != u.profile || u.profile.is_none() {
                 gap = true;
-            } else if tokens.is_none() {
-                tokens = old
-                    .report
-                    .tokens
-                    .as_ref()
-                    .filter(|t| (0..3600).contains(&(at - t.at)))
-                    .cloned();
+            } else {
+                if !gap
+                    && old.reset.abs_diff(u.reset) <= 2
+                    && old.reset > at
+                    && (0..=1200).contains(&(at - old.updated))
+                {
+                    prior_risk = old.report.risk_since;
+                }
+                tokens = tokens.or_else(|| {
+                    old.report
+                        .tokens
+                        .as_ref()
+                        .filter(|t| (0..3600).contains(&(at - t.at)))
+                        .cloned()
+                });
             }
         }
     }
@@ -463,6 +570,7 @@ pub fn update(u: &mut Usage, append: bool) {
             || fs::create_dir_all(folder()).is_ok() && save_samples(&file, &rows);
     }
     let mut report = analyze(&rows, last, tokens);
+    report.confirm_risk(at, prior_risk);
     report.saved = saved;
     u.report = report;
     if !append || !alerts() || stale(u) {
@@ -511,9 +619,9 @@ mod tests {
             point(t, 87, end),
             point(t + 300, 82, end),
             point(t + 600, 99, end),
-            point(t + 900, 76, end + 1),
-            point(t + 4500, 40, end + 1),
-            point(t + 4800, 36, end + 1),
+            point(t + 900, 76, end + DAY),
+            point(t + 4500, 40, end + DAY),
+            point(t + 4800, 36, end + DAY),
         ];
         let r = analyze(&rows, rows[5]);
         assert_eq!(r.daily[6], Some(45));
@@ -542,8 +650,10 @@ mod tests {
         }
         let r = analyze(&rows, point(t, 10, t + 2 * DAY));
         assert_eq!(r.days, 4);
-        assert!(r.warning);
-        assert!(r.exhaust.unwrap() < t + DAY);
+        // Six hours a day is enough for a rough estimate, not a risk verdict.
+        assert_eq!(r.confidence, Confidence::Low);
+        assert!(!r.warning);
+        assert!(r.exhaust.is_none());
         assert!((r.demand.unwrap() - 24.).abs() < 0.1);
         let safe = analyze(&rows, point(t, 60, t + 2 * DAY));
         assert!(safe.exhaust.is_none() && !safe.warning);

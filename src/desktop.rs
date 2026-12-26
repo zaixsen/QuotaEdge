@@ -442,7 +442,10 @@ pub unsafe fn menu(h: HWND) {
             }
             motion::play(h, 12);
         }
-        27 => watch::toggle(h),
+        27 => {
+            watch::toggle(h);
+            overview::redraw();
+        }
         28 => watch::notice::toggle(),
         29 => watch::notice::preview(h),
         30 => overview::show(h),

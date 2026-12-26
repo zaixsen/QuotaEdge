@@ -30,6 +30,7 @@ enum Event {
 struct Feed {
     event: Event,
     banked: bool,
+    full_pending: bool,
     post: Option<String>,
     checked: i64,
     observed: Option<i64>,
@@ -88,6 +89,10 @@ fn parse(raw: &[u8], at: i64) -> Option<Feed> {
         Some(Feed {
             event,
             banked: item["reset_type"] == "banked",
+            full_pending: item["reset_type"] == "full"
+                && item["status"] == "pending"
+                && (item.get("scope").is_none() || item["scope"] == "all")
+                && post.is_some(),
             post,
             observed: utc(&item["observed_at"]).or_else(|| utc(&item["announced_at"])),
             checked,
@@ -128,6 +133,14 @@ fn parse(raw: &[u8], at: i64) -> Option<Feed> {
     })
 }
 impl Feed {
+    fn full_before(&self, at: i64, weekly: i64) -> Option<(i64, bool)> {
+        match self.event(at) {
+            Event::Scheduled(t, by) if self.full_pending && !self.banked && t < weekly => {
+                Some((t, by))
+            }
+            _ => None,
+        }
+    }
     fn event(&self, at: i64) -> Event {
         if self.checked > 0 && at - self.checked > 1800 {
             return Event::Offline;
@@ -163,6 +176,14 @@ impl Feed {
 }
 pub fn enabled() -> bool {
     ON.get()
+}
+// Only used on the UI thread, as a conditional spending plan. Never replace
+// account timers or use this as evidence that a reset happened.
+pub fn full_before(at: i64, weekly: i64) -> Option<(i64, bool)> {
+    if !enabled() {
+        return None;
+    }
+    VIEW.with(|v| v.borrow().full_before(at, weekly))
 }
 pub fn height() -> i32 {
     if !enabled() {
@@ -327,6 +348,7 @@ pub fn demo(upcoming: bool) {
             post: Some("123".into()),
             observed: None,
             banked: false,
+            full_pending: upcoming,
         }
     })
 }
@@ -340,6 +362,28 @@ mod tests {
         let t = 1797724800;
         let f = parse(&serde_json::to_vec(&s).unwrap(), t - 60).unwrap();
         assert_eq!(f.event(t - 10), Event::Scheduled(t, true));
+        assert_eq!(f.full_before(t - 10, t + 100), Some((t, true)));
+        assert_eq!(f.full_before(t - 10, t), None);
+        assert_eq!(f.full_before(t, t + 100), None);
+        let mut stale = f.clone();
+        stale.checked = t - 2000;
+        assert_eq!(stale.full_before(t - 10, t + 100), None);
+        for (key, val) in [
+            ("status", "cancelled"),
+            ("scope", "other"),
+            ("reset_type", "banked"),
+            ("reset_type", "unknown"),
+            ("tweet_url", "https://untrusted.example/1"),
+        ] {
+            let mut other = s.clone();
+            other["data"]["scheduled_reset"][key] = json!(val);
+            assert_eq!(
+                parse(&serde_json::to_vec(&other).unwrap(), t - 60)
+                    .unwrap()
+                    .full_before(t - 10, t + 100),
+                None
+            );
+        }
         assert!(f.post.is_some());
         assert_eq!(f.event(t), Event::Awaiting);
         assert_eq!(f.event(t + 2000), Event::Offline);

@@ -2,23 +2,27 @@
 
 在 Windows 桌面边缘看 Codex 还剩多少额度。**悬停看重置倒计时，双击看用量分析**，不用反复打开用量页。
 
-[下载 Windows 1.5.2 x64 安装包](https://github.com/zaixsen/QuotaEdge/releases/download/v1.5.2/QuotaEdge-1.5.2-x64-Setup.exe) · [发布说明与校验文件](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.5.2) · [macOS 预览版](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.2.0-beta.1) · [MIT 许可](LICENSE) · [官方用量页](https://chatgpt.com/codex/settings/usage)
+[下载 Windows 1.6.0 x64 安装包](https://github.com/zaixsen/QuotaEdge/releases/download/v1.6.0/QuotaEdge-1.6.0-x64-Setup.exe) · [发布说明与校验文件](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.6.0) · [macOS 预览版](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.2.0-beta.1) · [MIT 许可](LICENSE) · [官方用量页](https://chatgpt.com/codex/settings/usage)
 
 ![深浅色圆环与剩余额度，演示数据](docs/rings.png)
 
 ## 快速开始
 
 1. 在 Windows 10/11 x64 上安装并登录 Codex。安装包只包含 Quota Edge。
-2. 运行 [QuotaEdge-1.5.2-x64-Setup.exe](https://github.com/zaixsen/QuotaEdge/releases/download/v1.5.2/QuotaEdge-1.5.2-x64-Setup.exe)。安装包没有 Windows Authenticode 证书签名，可用 PowerShell 的 `Get-FileHash` 与 [SHA256SUMS.txt](https://github.com/zaixsen/QuotaEdge/releases/download/v1.5.2/SHA256SUMS.txt) 核对。
+2. 运行 [QuotaEdge-1.6.0-x64-Setup.exe](https://github.com/zaixsen/QuotaEdge/releases/download/v1.6.0/QuotaEdge-1.6.0-x64-Setup.exe)。安装包没有 Windows Authenticode 证书签名，可用 PowerShell 的 `Get-FileHash` 与 [SHA256SUMS.txt](https://github.com/zaixsen/QuotaEdge/releases/download/v1.6.0/SHA256SUMS.txt) 核对。
 3. 启动后自动读取 Codex 的用量数据，无需再输入 API Key、密码或 Cookie。右键选择「启动与更新 → 开机自启」可在登录时启动，首次安装默认关闭。
 
-## Windows 1.5.2 · 在悬浮球旁设置自动用卡
+## Windows 1.6.0 · 今天还能用多少
 
-把鼠标移到悬浮球上，点击「重置卡」，就能在旁边打开设置面板。用开关启用临期自动用卡，拖动滑块时，面板会同步显示预计用卡时间。比如重置卡在 12:00 到期，选「1 小时 30 分钟」就会看到计划时间 10:30。
+双击悬浮球打开「用量分析」，查看轻度、平常和高强度使用各自可能消耗多少周额度。预测在本机运行，无需配置 AI 服务或 API Key。记录还少时，面板只给出有依据的短期粗估。[了解预测依据](#预测如何适应使用习惯)
 
-点击「保存」应用改动。点面板外、按 Esc 或点击「取消」会保留原设置。[查看滑块刻度、用卡提醒与跳过方式](#到期前自动用卡)
+想把额外重置纳入安排，右键选择 **用量与提醒 → 跟踪重置公告**。如果今天或明天有早于常规周重置的全量重置预告，面板会显示「按预告今日可用」，同时保留常规预算。预告可能延迟，到账以实际余额为准。[查看今日用量示例](#今天还可以用多少)
 
-**已开启自动更新的 1.5.0 和 1.5.1 用户**会在下次检查时收到新版。想立即升级，可右键托盘图标，选择「启动与更新 → 检查更新…」。
+| 平常使用够用，高强度时偏紧 | 有额外重置预告时的今日建议 |
+| --- | --- |
+| ![按三种使用强度估算周额度消耗，模拟数据](docs/forecast.png) | ![按额外重置预告安排今日用量，模拟数据](docs/extra-reset.png) |
+
+两张图均为模拟数据。已开启自动更新的 Windows 1.5.x 用户会在下次检查时收到新版。想立即升级，可右键托盘图标，选择「启动与更新 → 检查更新…」。
 
 ### 悬浮窗自动恢复
 
@@ -68,9 +72,33 @@ Codex 同时返回两项额度时，所有形状都会自动显示 5 小时和�
 
 程序每 5 分钟刷新额度，单击悬浮窗可立即刷新。Token 统计在后台读取，通常缓存 15 分钟。点击分析窗的「刷新」可以同时重查两项。按 Esc、右键或点击 × 关闭分析窗。
 
-- 最初按距离重置的剩余天数分配预算。账号数据充足时，程序会参考过去 28 个完整日的 Token 趋势调整每天的权重。Token 不直接换算为额度。
-- 积累至少 3 个有效日后，程序会结合使用时段、工作日和周末习惯估计重置前还需多少额度。每个有效日需有至少 6 小时有效观测。记录不足时会降低预测可信度，低可信度下不显示具体耗尽时间。
+- 预算按距离周重置的实际时间分配。例如明天 00:05 重置，只给明天预留 5 分钟对应的份额。历史充足后改用各时段的预计消耗分配预算。过去 28 个完整日的 Token 趋势只用于调整星期偏好，不直接换算为额度。
+- 积累至少 3 个有效日后，面板会估算**轻度、平常、高强度**三种情形下还会消耗多少周额度。每个有效日需要至少 6 小时观测。若本周还剩 51%，平常预计消耗 42%、高强度 67%，则按平常节奏预计还剩 9%，只有持续高强度使用才偏紧。这些是情景估算，不是用尽概率。
+- 样本少或数据缺口大时，只展示有观测依据的短期粗估（最长 6 小时），不提示整周不足。距周重置超过 48 小时且有效日不足 7 天时，也按低可信度处理。周额度风险需在中高可信度下持续至少 5 分钟、明显超过余额且距重置超过 6 小时，才会触发「可能不足」。短时消耗加快另行提示。
 - 「智能提醒」会提示用量增长过快、周额度可能不足、临近重置仍有较多余额等情况。点击弹窗可查看分析。提醒会在本机去重，额度与重置时间以官方用量页为准。
+
+### 今天还可以用多少
+
+常规周重置在今天或明天时，面板按当前余额和明天重置前的惯常用量给出建议。例如还剩 60%，明早 09:00 重置，如果那之前通常不用，今天就可以安排这 60%。若明早通常要用 5 个百分点，今天建议用 55%，留 5% 给明早。可比时段不足时按剩余时间分配。
+
+启用「跟踪重置公告」后，若有更早的全量重置预告，面板会单独标出「按预告今日可用」，并保留账号的常规周重置时间和原预算。预告可能延迟或不适用于当前账号，实际到账以账号余额为准。发卡、统计推测和过期预告不会提前改变预算。用量建议只供安排任务，不会自动消耗额度或使用重置卡。
+
+### 预测如何适应使用习惯
+
+预测在本机计算，不调用 AI 模型。程序会比较长期习惯、最近几天和相似工作日或周末的用量，按过去完整日期中可验证的 3 小时时段误差调整权重，并修正持续高估或低估。近 1 至 3 小时的连续消耗只短暂影响后续估计。多设备补记只影响总量，不分摊到夜间。重置时间有 1 至 2 秒的取整差异时，仍按同一周期计量。5 小时额度、周额度和用卡计划各自计算，预测不会触发自动用卡。
+
+<details>
+<summary>开发者如何在本机复核预测误差</summary>
+
+将环境变量 `QUOTA_BACKTEST_FILE` 指向要评估的单个本机周额度 CSV，在 Windows 项目目录运行以下命令。可用 `QUOTA_BACKTEST_UNTIL` 指定截止时刻（Unix 秒）。无需上传记录。
+
+```powershell
+cargo test --release --locked --offline intel::backtest::compare_history -- --exact --ignored --test-threads=1 --nocapture
+```
+
+回测以 1.5.2 为基线，每小时选择第一条记录，只使用当时已有的数据。双方均不加载事后 Token 统计。输出旧版和新版的平均绝对误差（周额度百分点）、平均偏差、不重叠窗口和有消耗窗口的结果。严格比较排除跨重置、记录中断和已耗尽的窗口，另列允许不超过 20 分钟且两端余额未变的短暂中断的对照结果。窗口可能重叠，缺少完整周期时不能据此判断整周预警准确率。
+
+</details>
 
 ### 多台电脑用同一个账号
 
@@ -201,7 +229,7 @@ makensis /INPUTCHARSET UTF8 setup.nsi
 维护者在同一个 Windows 签名账号下同步更新 `Cargo.toml`、`Cargo.lock` 和 `setup.nsi` 中的版本。按上面步骤构建后，用 PowerShell 生成更新清单并核验安装包。
 
 ```powershell
-$version = '1.5.2'
+$version = '1.6.0'
 $out = Join-Path $PWD "target\publish-$version"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 Copy-Item -LiteralPath ".\QuotaEdge-$version-x64-Setup.exe" -Destination $out -Force

@@ -58,7 +58,20 @@ pub fn inline(u: &Usage) -> String {
     if let Some(p) = intel::plan(u, now()) {
         return p.inline();
     }
-    format!("{} · 今日约 {}%", intel::state(u), u.report.budget)
+    if let Some(p) = intel::closing_plan(u, now()) {
+        let prefix = if p.extra { "按预告" } else { "" };
+        return format!("{prefix}今日可用{}%", p.today);
+    }
+    format!("{} · 今日{}%", intel::state(u), u.report.budget)
+}
+fn demand_label(n: f64) -> String {
+    if n > 0. && n < 1. {
+        "<1%".into()
+    } else if n > 999. {
+        ">999%".into()
+    } else {
+        format!("{n:.0}%")
+    }
 }
 unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
     let token = tab == Tab::Tokens;
@@ -113,8 +126,17 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
     } else {
         intel::plan(u, at)
     };
-    let color = if stale || (r.warning && plan.is_none()) || u.pct <= 10 {
+    let low = r.confidence == intel::Confidence::Low;
+    let closing = intel::closing_plan(u, at);
+    let weekly =
+        !stale && !only_short && automatic.is_none() && plan.is_none() && closing.is_none();
+    let warning = weekly && r.warning && !low;
+    let color = if stale {
+        p.dim
+    } else if warning || (weekly && u.pct == 0) {
         p.warning
+    } else if weekly && (low || r.heavy.or(r.demand).is_some_and(|n| n > u.pct as f64)) {
+        p.link
     } else {
         mint
     };
@@ -177,6 +199,17 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
             ),
             ("近一小时", percent(r.hour)),
             match plan {
+                _ if closing.is_some() => {
+                    let c = closing.unwrap();
+                    (
+                        if c.extra {
+                            "按预告今日可用"
+                        } else {
+                            "今日还可用"
+                        },
+                        format!("{}%", c.today),
+                    )
+                }
                 Some(intel::Plan::Pace { next_day, .. }) => {
                     ("未来 24h 目标", format!("{next_day}%"))
                 }
@@ -443,7 +476,34 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
         text(15, 322, 358, 12, false, p.dim, DT_CENTER, &note);
     }
     c.rect(18, 355, 352, 79, 16, fill);
-    let guide = if let Some(t) = automatic {
+    let guide = if let Some(c) = closing {
+        let day = if c.tomorrow { "明天" } else { "今天" };
+        let time = &local(c.deadline)[6..];
+        let kind = if c.extra {
+            "额外重置预告"
+        } else {
+            "周额度重置"
+        };
+        let by = if c.by { "最晚" } else { "" };
+        let summary = format!("{kind} · {by}{day} {time}");
+        let (heading, note) = if c.reserve > 0 {
+            (
+                "用量安排",
+                format!("今天还可用 {}%，明天重置前预留 {}%。", c.today, c.reserve),
+            )
+        } else if c.tomorrow {
+            (
+                "今天可用完",
+                format!("明天重置前若无任务，今天可用完剩余 {}%。", c.today),
+            )
+        } else {
+            (
+                "重置前可用",
+                format!("今天 {time} 前还可安排 {}%，重置后重新计算。", c.today),
+            )
+        };
+        Some((heading, summary, note))
+    } else if let Some(t) = automatic {
         let note = if matches!(plan, Some(intel::Plan::Pace { .. })) && t.due() > at + 3600 {
             format!("预计 {} 用卡，使用前会弹窗提醒。", local(t.due()))
         } else {
@@ -469,29 +529,73 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
     } else {
         plan.map(|p| p.guide(at))
     };
+    // The three estimates are amounts of the full weekly allowance, not
+    // percentages of the remaining balance, and never use the five-hour meter.
+    let short_view = low && u.reset - u.updated > 6 * 3600;
+    let scenarios = if !weekly || u.pct == 0 {
+        None
+    } else if short_view {
+        r.next_six
+    } else {
+        r.light
+            .zip(r.demand)
+            .zip(r.heavy)
+            .map(|((a, b), c)| [a, b, c])
+    };
     let heading = guide.as_ref().map_or_else(|| intel::state(u), |v| v.0);
-    text(31, 361, 95, 14, true, color, 0, heading);
+    let heading_y = if scenarios.is_some() { 357 } else { 361 };
+    text(31, heading_y, 95, 14, true, color, 0, heading);
     let pred = if stale {
         "数据过期，请刷新".into()
     } else if let Some((_, summary, _)) = &guide {
         summary.clone()
     } else if u.pct == 0 {
         "等待额度重置".into()
-    } else if r.confidence == intel::Confidence::Low && r.demand.is_some() {
-        format!("重置前粗估还需 {:.0}%", r.demand.unwrap_or_default())
-    } else if let Some(t) = r.exhaust {
+    } else if short_view && scenarios.is_some() {
+        "未来 6 小时 · 周额度消耗粗估".into()
+    } else if short_view && r.demand.is_some() {
+        "同一时段的有效记录不足".into()
+    } else if scenarios.is_some() {
+        let estimate = if low { "粗估" } else { "预计" };
+        format!("{} 重置前{estimate}还需的周额度", local(u.reset))
+    } else if low && r.demand.is_some() {
+        format!("周重置前粗估还需 {:.0}%", r.demand.unwrap_or_default())
+    } else if let Some(t) = r.exhaust.filter(|_| warning) {
         format!("预计 {} 用尽", local(t))
     } else if let Some(n) = r.demand {
-        format!("重置前预计还需 {:.0}%", n)
+        format!("周重置前预计还需 {:.0}%", n)
     } else if r.pattern.is_some() {
         "预算已参考账号使用习惯".into()
     } else {
         "均分预算 · 暂无耗尽预测".into()
     };
-    text(110, 361, 245, 12, true, p.ink, DT_RIGHT, &pred);
+    text(126, heading_y, 229, 12, true, p.ink, DT_RIGHT, &pred);
+    if let Some(amounts) = scenarios {
+        for (i, (label, amount)) in ["轻度", "平常", "高强度"]
+            .into_iter()
+            .zip(amounts)
+            .enumerate()
+        {
+            let x = 31 + 114 * i as i32;
+            if i != 0 {
+                c.rect(x - 9, 385, 1, 14, 0, p.line);
+            }
+            text(x, 380, 40, 12, false, p.dim, 0, label);
+            text(
+                x + 40,
+                380,
+                56,
+                14,
+                true,
+                if i == 1 { color } else { p.ink },
+                DT_RIGHT,
+                &demand_label(amount),
+            );
+        }
+    }
     text(
         31,
-        391,
+        if scenarios.is_some() { 403 } else { 391 },
         328,
         12,
         false,
@@ -509,6 +613,10 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
         "预测暂不可用".into()
     } else if only_short {
         "等待可用的周额度数据".into()
+    } else if closing.is_some_and(|c| c.extra) {
+        format!("预告待兑现 · 常规周预算今日 {}%", r.budget)
+    } else if closing.is_some() {
+        "按本周余额与重置时间安排".into()
     } else if matches!(plan, Some(intel::Plan::Pace { .. })) {
         if u.cards.view(at).partial {
             "仅参考已知的最早到期时间".into()
@@ -523,10 +631,16 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
         }
     } else if plan.is_some() {
         "用卡前请核对官方用量页".into()
+    } else if automatic.is_some() {
+        "仅对本机当前账号生效".into()
     } else if token && r.tokens.as_ref().is_some_and(|t| now() - t.at >= 900) {
         "Token 来自缓存，可手动刷新".into()
     } else if !intel::history() || u.profile.is_none() || !r.saved {
         "本机未记录额度变化".into()
+    } else if let Some(t) = r.exhaust.filter(|_| warning && scenarios.is_some()) {
+        format!("预计 {} 用尽 · 可信度{}", local(t), r.confidence.label())
+    } else if tab == Tab::Quota && scenarios.is_some() {
+        format!("预测可信度{}  ·  {} 个有效日", r.confidence.label(), r.days)
     } else {
         let detail = if tab == Tab::Devices {
             "按账号统计，不区分设备"
@@ -749,7 +863,10 @@ fn dashboard_preview() {
         r.skipped = 1;
         r.confidence = intel::Confidence::Low;
         r.days = 8;
+        r.light = Some(26.);
         r.demand = Some(42.);
+        r.heavy = Some(67.);
+        r.next_six = Some([2., 5., 9.]);
         r.peak_hour = Some(20);
         r.daily = [
             Some(7),
@@ -769,11 +886,28 @@ fn dashboard_preview() {
             (Tab::Quota, "false"),
             (Tab::Tokens, "true"),
             (Tab::Devices, "devices"),
+            (Tab::Quota, "forecast"),
+            (Tab::Quota, "extra"),
+            (Tab::Quota, "risk"),
             (Tab::Quota, "plan"),
             (Tab::Quota, "ready"),
             (Tab::Quota, "hold"),
         ] {
-            if name == "plan" {
+            if name == "forecast" {
+                u.report.confidence = intel::Confidence::Medium;
+            } else if name == "extra" {
+                watch::demo(true);
+                assert!(intel::closing_plan(&u, at).is_some_and(|plan| plan.extra && plan.by));
+            } else if name == "risk" {
+                watch::demo(false);
+                u.report.warning = true;
+                u.report.light = Some(43.);
+                u.report.demand = Some(68.);
+                u.report.heavy = Some(103.);
+                u.report.exhaust = Some(at + 2 * 86400);
+            } else if name == "plan" {
+                u.report.warning = false;
+                u.report.exhaust = None;
                 u.pct = 90;
                 u.reset = at + 7 * 86400;
                 u.cards = data::Cards::read(
@@ -785,7 +919,10 @@ fn dashboard_preview() {
             } else if name == "hold" {
                 u.reset = at + 4 * 3600;
             }
-            LIGHT.store(matches!(name, "true" | "devices" | "ready"), Relaxed);
+            LIGHT.store(
+                matches!(name, "true" | "devices" | "ready" | "forecast"),
+                Relaxed,
+            );
             let pixels =
                 smooth::render_pixels(dc, W * 2, H * 2, 192, None, |c| paint(c, Some(&u), tab));
             assert_eq!(pixels.len(), (W * H * 4) as usize);

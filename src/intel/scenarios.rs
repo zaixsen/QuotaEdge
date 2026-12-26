@@ -122,13 +122,14 @@ fn delayed_tokens_only_reweight_budget_without_replaying_spend() {
     let mut u = usage(s[1], run(&s));
     u.report.event = Some(Pending::default());
     let base = u.report.budget;
-    assert_eq!(base, 20);
+    // Noon to noon three days later: today contributes twelve of 72 hours.
+    assert_eq!(base, 13);
     attach_tokens(&mut u, tokens(t, 13, 1));
     assert!(u.report.pattern.is_none());
     assert_eq!(u.report.budget, base);
     attach_tokens(&mut u, tokens(t, 28, 1));
     let higher = u.report.budget;
-    assert!(higher > base && higher <= 25);
+    assert!(higher > base && higher <= 17);
     let mut scaled = tokens(t, 28, 1000);
     scaled.daily.insert(iso(t), u64::MAX);
     attach_tokens(&mut u, scaled);
@@ -188,7 +189,7 @@ fn trustworthy_history_and_ambiguous_gaps_change_confidence_and_alerts() {
     let low = usage(last, run(&interrupted));
     assert_eq!(low.report.unassigned, 35);
     assert_eq!(low.report.confidence, Confidence::Low);
-    assert!(low.report.warning);
+    assert!(!low.report.warning);
     assert!(low.report.peak_hour.is_none());
     assert!(alert(&low).is_none());
 }
@@ -203,4 +204,147 @@ fn today_does_not_inherit_last_weeks_hourly_habits_from_a_long_gap() {
     let r = analyze(&rows, point(t, 40, t + 2 * DAY), None);
     assert!(r.demand.is_none());
     assert_eq!(r.confidence, Confidence::Low);
+}
+
+#[test]
+fn deadline_jitter_does_not_lose_usage_or_double_charge_a_correction() {
+    let t = noon();
+    let end = t + DAY;
+    let mut s = vec![
+        point(t, 80, end),
+        point(t + 300, 78, end + 1),
+        point(t + 600, 75, end - 1),
+        point(t + 900, 100, end),
+        point(t + 1200, 74, end + 1),
+    ];
+    assert_eq!(run(&s).daily[6], Some(6));
+    s.push(point(t + 1500, 97, end + DAY));
+    s.push(point(t + 1800, 96, end + DAY + 1));
+    assert_eq!(run(&s).daily[6], Some(7));
+    let crossing = [point(t, 60, t + 300), point(t + 300, 40, t + 301)];
+    assert_eq!(run(&crossing).daily[6], None);
+    let old_fixture = [
+        point(t, 87, end),
+        point(t + 300, 82, end),
+        point(t + 600, 99, end),
+        point(t + 900, 76, end + 1),
+        point(t + 4500, 40, end + 1),
+        point(t + 4800, 36, end + 1),
+    ];
+    let jitter = run(&old_fixture);
+    assert_eq!(
+        (jitter.daily[6], jitter.recovered, jitter.hour),
+        (Some(51), 36, Some(4))
+    );
+}
+
+#[test]
+fn partial_dates_and_quiet_night_are_not_whole_workdays() {
+    let t = noon();
+    let midnight = t + 12 * H;
+    assert_eq!(analyze(&[], point(t, 80, midnight + 300), None).budget, 79);
+    let night = point(t + 10 * H, 10, midnight + H);
+    let quiet = analyze(&training(8, 20), night, None);
+    assert!(quiet.demand.unwrap() < 1.0);
+    assert!(!quiet.warning);
+    let near = analyze(&training(8, 20), point(t, 1, t + 5 * H), None);
+    assert!(!near.warning);
+}
+
+#[test]
+fn recent_pace_decays_and_gaps_never_become_a_burst() {
+    let t = noon();
+    let end = t + 4 * DAY;
+    let mut pre = training(8, 17);
+    let last = point(t, 50, end);
+    let normal = analyze(&pre, last, None);
+    for i in 0..=12 {
+        pre.push(point(t - H + i * 300, 62 - i, end));
+    }
+    let fast = run(&pre);
+    let effect = fast.demand.unwrap() - normal.demand.unwrap();
+    assert!(effect > 0. && effect < 3.);
+    assert!(fast.light <= fast.demand && fast.demand <= fast.heavy);
+    let fixed = model::project_for_test(&pre, last, t + 3 * H);
+    pre.push(point(t + H, 20, end));
+    assert_eq!(model::project_for_test(&pre, last, t + 3 * H), fixed);
+    pre.pop();
+    pre.last_mut().unwrap().boundary = Boundary::Gap;
+    assert_eq!(run(&pre).demand, normal.demand);
+}
+
+#[test]
+fn insufficient_evidence_limits_the_outlook_and_cannot_trigger_risk() {
+    let t = noon();
+    let last = point(t, 4, t + 6 * DAY);
+    let history = training(4, 17);
+    let r = analyze(&history, last, None);
+    assert_eq!(r.confidence, Confidence::Low);
+    let [a, b, c] = r.next_six.unwrap();
+    assert!(a <= b && b <= c);
+    assert_eq!(Some(b), model::project_for_test(&history, last, t + 6 * H));
+    assert!(b < r.demand.unwrap());
+    assert!(!r.warning && r.exhaust.is_none());
+    assert!(alert(&usage(last, r)).is_none());
+}
+
+#[test]
+fn require_persistent_risk_across_refreshes() {
+    let t = noon();
+    let mut r = Report::default();
+    for (offset, candidate, show) in [
+        (0, true, false),
+        (0, true, false),
+        (60, true, false),
+        (299, true, false),
+        (300, true, true),
+        (301, false, false),
+        (600, true, false),
+    ] {
+        let prior = r.risk_since;
+        r.warning = candidate;
+        r.confirm_risk(t + offset, prior);
+        assert_eq!(r.warning, show);
+    }
+}
+
+#[test]
+fn tomorrow_reset_uses_only_the_pre_reset_part_of_tomorrow() {
+    let t = noon();
+    let end = t + 6 * DAY;
+    let next = t + 20 * H;
+    let last = point(t, 74, end);
+    let mut rows = Vec::new();
+    for age in (1..=4).rev() {
+        let start = t - age * DAY - 12 * H;
+        for step in 0..=40 {
+            rows.push(point(
+                start + step * 900,
+                100 - if age == 1 && step > 20 { 8 } else { 0 },
+                start + DAY,
+            ));
+        }
+    }
+    let mut u = usage(last, analyze(&rows, last, None));
+    assert!(closing_at(&u, t, None).is_none());
+    let p = closing_at(&u, t, Some((next, true))).unwrap();
+    assert!(p.extra && p.by && p.tomorrow);
+    assert_eq!((p.today, p.reserve), (74, 0));
+    for row in &mut rows {
+        if wall(row.at) % DAY > 3 * H {
+            row.pct -= 5;
+        }
+    }
+    u.report = analyze(&rows, last, None);
+    let p = closing_at(&u, t, Some((next, true))).unwrap();
+    assert_eq!((p.today, p.reserve), (69, 5));
+    assert_eq!(u.reset, end);
+    u.reset = next;
+    let regular = closing_at(&u, t, None).unwrap();
+    assert!(!regular.extra && regular.tomorrow);
+    assert_eq!((regular.today, regular.reserve), (69, 5));
+    let same = closing_at(&u, t + 13 * H, None).unwrap();
+    assert_eq!((same.today, same.reserve), (74, 0));
+    assert!(!same.tomorrow);
+    assert!(closing_at(&u, next, None).is_none());
 }
