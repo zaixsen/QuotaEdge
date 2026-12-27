@@ -576,7 +576,15 @@ impl Canvas {
                         &window.and_then(|w| w.reset).map_or("—".into(), eta),
                     );
                 }
-                row(62, "重置时间", &gauges::reset_label(window, at));
+                row(
+                    62,
+                    if a.has_week {
+                        "下次周重置"
+                    } else {
+                        "下次重置"
+                    },
+                    &gauges::reset_label(window, at),
+                );
                 row(84, "积分余额", &a.credits);
                 111
             };
@@ -897,7 +905,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             let dpi = GetDpiForWindow(h) as i32;
             let top = r.bottom - (watch::height() * dpi + 48) / 96;
             if watch::enabled() && y >= top {
-                watch::open(y >= r.bottom - 27 * dpi / 96 && x < 100 * dpi / 96);
+                watch::open(
+                    y >= r.bottom - 27 * dpi / 96 && x < 100 * dpi / 96,
+                    y < top + 24 * dpi / 96,
+                );
             } else if y >= top - 28 * dpi / 96 {
                 overview::show(bar)
             } else if y > top - 62 * dpi / 96 {

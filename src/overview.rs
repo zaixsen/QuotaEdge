@@ -613,6 +613,8 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
         "预测暂不可用".into()
     } else if only_short {
         "等待可用的周额度数据".into()
+    } else if let Some(t) = watch::post_estimate(at, u.reset) {
+        format!("下次额外重置 · 推算最晚 {}", local(t))
     } else if closing.is_some_and(|c| c.extra) {
         format!("预告待兑现 · 常规周预算今日 {}%", r.budget)
     } else if closing.is_some() {

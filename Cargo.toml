@@ -1,6 +1,6 @@
 [package]
 name="quota-edge"
-version="1.6.0"
+version="1.6.1"
 license="MIT"
 repository="https://github.com/zaixsen/QuotaEdge"
 description="A compact Windows desktop meter for Codex five-hour and weekly usage"

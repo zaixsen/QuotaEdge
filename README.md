@@ -2,27 +2,37 @@
 
 在 Windows 桌面边缘看 Codex 还剩多少额度。**悬停看重置倒计时，双击看用量分析**，不用反复打开用量页。
 
-[下载 Windows 1.6.0 x64 安装包](https://github.com/zaixsen/QuotaEdge/releases/download/v1.6.0/QuotaEdge-1.6.0-x64-Setup.exe) · [发布说明与校验文件](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.6.0) · [macOS 预览版](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.2.0-beta.1) · [MIT 许可](LICENSE) · [官方用量页](https://chatgpt.com/codex/settings/usage)
+[下载 Windows 1.6.1 x64 安装包](https://github.com/zaixsen/QuotaEdge/releases/download/v1.6.1/QuotaEdge-1.6.1-x64-Setup.exe) · [发布说明与校验文件](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.6.1) · [macOS 预览版](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.2.0-beta.1) · [MIT 许可](LICENSE) · [官方用量页](https://chatgpt.com/codex/settings/usage)
 
 ![深浅色圆环与剩余额度，演示数据](docs/rings.png)
 
 ## 快速开始
 
 1. 在 Windows 10/11 x64 上安装并登录 Codex。安装包只包含 Quota Edge。
-2. 运行 [QuotaEdge-1.6.0-x64-Setup.exe](https://github.com/zaixsen/QuotaEdge/releases/download/v1.6.0/QuotaEdge-1.6.0-x64-Setup.exe)。安装包没有 Windows Authenticode 证书签名，可用 PowerShell 的 `Get-FileHash` 与 [SHA256SUMS.txt](https://github.com/zaixsen/QuotaEdge/releases/download/v1.6.0/SHA256SUMS.txt) 核对。
+2. 运行 [QuotaEdge-1.6.1-x64-Setup.exe](https://github.com/zaixsen/QuotaEdge/releases/download/v1.6.1/QuotaEdge-1.6.1-x64-Setup.exe)。安装包没有 Windows Authenticode 证书签名，可用 PowerShell 的 `Get-FileHash` 与 [SHA256SUMS.txt](https://github.com/zaixsen/QuotaEdge/releases/download/v1.6.1/SHA256SUMS.txt) 核对。
 3. 启动后自动读取 Codex 的用量数据，无需再输入 API Key、密码或 Cookie。右键选择「启动与更新 → 开机自启」可在登录时启动，首次安装默认关闭。
 
-## Windows 1.6.0 · 今天还能用多少
+## Windows 1.6.1 · 同时看到上次重置和下次预告
+
+右键选择 **用量与提醒 → 跟踪重置公告**，再把鼠标移到悬浮球上。上方显示账号的常规重置时间，下方并列显示最近一次公开记录和下一次额外重置预告。点击对应行可核对来源。
+
+有时同一条原帖既确认了上次重置，又预告了下一次。即使公告接口没有单列下次时间，程序也会尝试从原帖的明确时间和时区换算，标注「推算」并显示倒计时。推算结果只用于展示和提醒，不改变周预算或自动用卡计划。时间不明确时不会猜测日期。
+
+<img src="docs/next-reset.png" alt="模拟悬停面板，分别显示常规周重置、上次重置和从原帖推算的下次预告" width="280">
+
+图中为模拟数据。已开启自动更新的 Windows 1.5.x 和 1.6.0 用户会在下次检查时收到新版。想立即升级，可右键选择「启动与更新 → 检查更新…」。
+
+## 今天还能用多少
 
 双击悬浮球打开「用量分析」，查看轻度、平常和高强度使用各自可能消耗多少周额度。预测在本机运行，无需配置 AI 服务或 API Key。记录还少时，面板只给出有依据的短期粗估。[了解预测依据](#预测如何适应使用习惯)
 
-想把额外重置纳入安排，右键选择 **用量与提醒 → 跟踪重置公告**。如果今天或明天有早于常规周重置的全量重置预告，面板会显示「按预告今日可用」，同时保留常规预算。预告可能延迟，到账以实际余额为准。[查看今日用量示例](#今天还可以用多少)
+如果公告接口明确列出今天或明天有更早的全量重置，面板会显示「按预告今日可用」，同时保留常规预算。预告可能延迟，到账以实际余额为准。[查看今日用量示例](#今天还可以用多少)
 
 | 平常使用够用，高强度时偏紧 | 有额外重置预告时的今日建议 |
 | --- | --- |
 | ![按三种使用强度估算周额度消耗，模拟数据](docs/forecast.png) | ![按额外重置预告安排今日用量，模拟数据](docs/extra-reset.png) |
 
-两张图均为模拟数据。已开启自动更新的 Windows 1.5.x 用户会在下次检查时收到新版。想立即升级，可右键托盘图标，选择「启动与更新 → 检查更新…」。
+两张图均为模拟数据。
 
 ### 悬浮窗自动恢复
 
@@ -152,7 +162,9 @@ cargo test --release --locked --offline intel::backtest::compare_history -- --ex
 
 ### 重置公告与桌面提醒
 
-右键选择「用量与提醒 → 跟踪重置公告」即可开启。首次启用时会记住已有公告，不补发旧消息。每 3 分钟查询一次 [GPT Resets](https://gpt-resets.com/) 的公开记录。明确的预告会显示本地时间和倒计时，只有线索时显示「时间待定」。预告到点后会重新查询账号额度。
+右键选择「用量与提醒 → 跟踪重置公告」即可开启。首次启用时会记住已有公告，不补发旧消息。每 3 分钟查询一次 [GPT Resets](https://gpt-resets.com/) 的公开记录。悬停可同时查看过去 48 小时内的最近一次记录和下次预告。点击对应行查看来源。预告到点后会重新查询账号额度。
+
+如果同一则原帖同时确认了上次重置并明确预告下一次，程序会在缺少独立预告时尝试按原帖发布时间和明确时区换算，标注「推算」。推算时间只用于展示和提醒，不会改写常规周重置、预算或自动用卡计划。未公布时间时显示「暂无明确预告」或「时间待定」。
 
 ![深浅色桌面提醒预览，时间为模拟数据](docs/reset-notice.png)
 
@@ -229,7 +241,7 @@ makensis /INPUTCHARSET UTF8 setup.nsi
 维护者在同一个 Windows 签名账号下同步更新 `Cargo.toml`、`Cargo.lock` 和 `setup.nsi` 中的版本。按上面步骤构建后，用 PowerShell 生成更新清单并核验安装包。
 
 ```powershell
-$version = '1.6.0'
+$version = '1.6.1'
 $out = Join-Path $PWD "target\publish-$version"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 Copy-Item -LiteralPath ".\QuotaEdge-$version-x64-Setup.exe" -Destination $out -Force

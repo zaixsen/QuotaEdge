@@ -88,7 +88,11 @@ fn message(feed: &Feed, at: i64) -> Option<Notice> {
     let (id, title, body) = match feed.event(at) {
         Event::Scheduled(t, by) => (
             format!("schedule-{t}"),
-            format!("Codex {kind}预告"),
+            if feed.inferred {
+                format!("Codex {kind} · 原帖推算")
+            } else {
+                format!("Codex {kind}预告")
+            },
             format!(
                 "{}{} · 还剩 {}",
                 if by { "最晚 " } else { "预计 " },
