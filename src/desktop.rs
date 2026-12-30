@@ -166,7 +166,7 @@ pub unsafe fn down(h: HWND) {
     redeem::dismiss_panel();
     if LOCK.load(Relaxed) {
         motion::play(h, 5);
-        refresh(h);
+        polling::manual(h, false);
         return;
     }
     let p = cursor();
@@ -203,7 +203,7 @@ pub unsafe fn up(h: HWND) {
         ReleaseCapture();
         motion::play(h, if moved { 7 } else { 5 });
         if !moved {
-            refresh(h);
+            polling::manual(h, false);
             return;
         }
         let p = cursor();
@@ -248,11 +248,19 @@ pub unsafe fn tray(h: HWND, op: u32) -> bool {
     n.uFlags = NIF_TIP | NIF_MESSAGE | NIF_ICON;
     let at = now();
     let data = DATA.lock().unwrap();
-    let u = data.as_ref().filter(|u| !intel::stale(u));
-    let meters = u.map(|u| u.meters(at)).unwrap_or_default();
+    let u = data
+        .as_ref()
+        .filter(|u| u.display_meters(at).focus().is_some());
+    let meters = u.map(|u| u.display_meters(at)).unwrap_or_default();
     let label = u.map_or_else(
         || "Quota Edge · 等待刷新".to_string(),
-        |a| gauges::tray_text(a, at),
+        |a| {
+            if intel::stale(a) {
+                format!("缓存 {} · {}", local(a.updated), gauges::tray_text(a, at))
+            } else {
+                gauges::tray_text(a, at)
+            }
+        },
     );
     drop(data);
     for (d, s) in n.szTip.iter_mut().zip(label.encode_utf16()) {
@@ -341,6 +349,9 @@ unsafe fn build_menu(visible: bool) -> (HMENU, Vec<String>) {
     if motion::active() {
         AppendMenuW(appearance, MF_STRING, 26, w!("预览龙娘动作"));
     }
+    if PET.load(Relaxed) && dragon::ANIMATE.load(Relaxed) {
+        AppendMenuW(appearance, MF_STRING, 35, w!("预览满额庆祝"));
+    }
     let position = group(w!("大小与位置"));
     AppendMenuW(position, MF_STRING, 8, w!("调整大小…"));
     AppendMenuW(position, flag(LOCK.load(Relaxed)), 4, w!("锁定位置"));
@@ -407,7 +418,7 @@ pub unsafe fn menu(h: HWND) {
     MENU_OPEN.set(false);
     PostMessageW(h, WM_NULL, 0, 0);
     match id {
-        1 => refresh(h),
+        1 => polling::manual(h, false),
         2 => usage_page(),
         3 => {
             DestroyWindow(h);
@@ -452,6 +463,12 @@ pub unsafe fn menu(h: HWND) {
         31 => intel::toggle(false),
         34 => {
             SendMessageW(h, WM_COMMAND, 34, 0);
+        }
+        35 => {
+            if IsWindowVisible(h) == 0 {
+                toggle(h);
+            }
+            SendMessageW(h, WM_COMMAND, 35, 0);
         }
         32 | 33 => {
             if id == 33 {
@@ -530,7 +547,7 @@ fn grouped_menu() {
             commands(m, &mut ids);
             ids.sort_unstable();
             let mut expected: Vec<u32> = (1..=14)
-                .chain(20..=34)
+                .chain(20..=35)
                 .chain(100..100 + skins.len() as u32)
                 .collect();
             expected.sort_unstable();

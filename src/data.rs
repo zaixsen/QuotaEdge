@@ -77,6 +77,16 @@ impl Usage {
         if at - self.updated > 600 {
             return Meters::default();
         }
+        self.valid_windows(at)
+    }
+    // Display only. Never extend the freshness window for alerts or card use.
+    pub fn display_meters(&self, at: i64) -> Meters {
+        if at - self.updated > 1800 {
+            return Meters::default();
+        }
+        self.valid_windows(at)
+    }
+    fn valid_windows(&self, at: i64) -> Meters {
         Meters {
             five: self.short.filter(|w| w.current(at)).map(|w| w.pct),
             week: self.week().filter(|w| w.current(at)).map(|w| w.pct),
@@ -242,11 +252,13 @@ pub(super) fn parse(r: Value) -> Option<Usage> {
     } else {
         return None;
     };
+    let updated = now();
     let window = |mins| {
         let find = |bucket: &Value| {
             ["primary", "secondary"]
                 .into_iter()
-                .find_map(|slot| Window::read(&bucket[slot], mins))
+                .filter_map(|slot| Window::read(&bucket[slot], mins))
+                .find(|w| w.current(updated))
         };
         find(b).or_else(|| {
             if named.is_object() && same_bucket {
@@ -265,7 +277,6 @@ pub(super) fn parse(r: Value) -> Option<Usage> {
     } else {
         c["balance"].as_str().unwrap_or("—").to_string()
     };
-    let updated = now();
     let mut cards = Cards::read(&r["rateLimitResetCredits"], updated);
     let profile = r["accountId"]
         .as_str()
@@ -291,44 +302,146 @@ pub(super) fn parse(r: Value) -> Option<Usage> {
         updated,
     })
 }
-pub(super) fn receive(lines: &mut std::io::Lines<impl BufRead>, id: i32) -> Option<Value> {
-    for line in lines.by_ref() {
-        let v: Value = serde_json::from_str(&line.ok()?).ok()?;
-        if v["id"] == id {
-            return v.get("result").cloned();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadError {
+    Start,
+    Connection,
+    Timeout,
+    Login,
+    Limited,
+    Service,
+    Unusable,
+}
+impl ReadError {
+    fn from_rpc(error: &Value) -> Self {
+        let message = error["message"].as_str().unwrap_or("").to_ascii_lowercase();
+        let has = |terms: &[&str]| terms.iter().any(|t| message.contains(t));
+        let status = |code: i64| {
+            [
+                &error["code"],
+                &error["data"]["status"],
+                &error["data"]["statusCode"],
+            ]
+            .iter()
+            .any(|v| {
+                v.as_i64() == Some(code)
+                    || v.as_str().and_then(|s| s.parse::<i64>().ok()) == Some(code)
+            })
+        };
+        if status(401)
+            || has(&[
+                "401 unauthorized",
+                "status 401",
+                "http 401",
+                "sign-in required",
+                "not signed in",
+                "requires authentication",
+                "requires a chatgpt",
+                "not logged in",
+                "login required",
+                "authentication required",
+                "please log in",
+                "sign in again",
+                "token expired",
+                "not authenticated",
+                "invalid_grant",
+            ])
+        {
+            Self::Login
+        } else if status(429)
+            || has(&[
+                "429 too many",
+                "too many requests",
+                "http 429",
+                "status 429",
+                "status: 429",
+            ])
+        {
+            Self::Limited
+        } else if has(&["timed out", "timeout", "deadline exceeded"]) {
+            Self::Timeout
+        } else if has(&["connect", "network", "sending request", "dns"]) {
+            Self::Connection
+        } else {
+            Self::Service
         }
     }
-    None
+    pub fn retry_immediately(self) -> bool {
+        matches!(self, Self::Timeout | Self::Connection | Self::Service)
+    }
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Start => "无法启动 Codex",
+            Self::Login => "请重新登录 Codex",
+            Self::Connection => "连接中断，自动重试",
+            Self::Timeout => "读取超时，自动重试",
+            Self::Unusable => "暂无有效额度，自动重试",
+            Self::Service => "读取失败，自动重试",
+            Self::Limited => "请求受限，稍后重试",
+        }
+    }
+}
+fn reply(lines: &mut std::io::Lines<impl BufRead>, id: i32) -> Result<Value, ReadError> {
+    for line in lines.by_ref() {
+        let line = line.map_err(|_| ReadError::Connection)?;
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v["id"] == id {
+            if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+                return Err(ReadError::from_rpc(e));
+            }
+            return v.get("result").cloned().ok_or(ReadError::Unusable);
+        }
+    }
+    Err(ReadError::Connection)
+}
+pub(super) fn receive(lines: &mut std::io::Lines<impl BufRead>, id: i32) -> Option<Value> {
+    reply(lines, id).ok()
 }
 pub(super) fn read_limits(
     input: &mut impl Write,
     lines: &mut std::io::Lines<impl BufRead>,
 ) -> Option<Value> {
+    request_limits(input, lines).ok()
+}
+fn request_limits(
+    input: &mut impl Write,
+    lines: &mut std::io::Lines<impl BufRead>,
+) -> Result<Value, ReadError> {
     let init = serde_json::json!({
         "id": 1, "method": "initialize",
         "params": {"clientInfo": {"name": "quota-edge", "version": env!("CARGO_PKG_VERSION")}}
     });
-    writeln!(input, "{init}").ok()?;
-    receive(lines, 1)?;
+    writeln!(input, "{init}").map_err(|_| ReadError::Connection)?;
+    reply(lines, 1)?;
     input
         .write_all(
             br#"{"method":"initialized","params":{}}
 {"id":2,"method":"account/rateLimits/read","params":{}}
 "#,
         )
-        .ok()?;
-    receive(lines, 2)
+        .map_err(|_| ReadError::Connection)?;
+    reply(lines, 2)
 }
 fn protocol(
     mut input: impl Write,
     output: impl std::io::Read,
-    quota: mpsc::Sender<Usage>,
+    quota: mpsc::Sender<Result<Usage, ReadError>>,
     force_tokens: bool,
 ) -> Option<crate::intel::Tokens> {
     let mut lines = BufReader::new(output).lines();
-    let current = parse(read_limits(&mut input, &mut lines)?)?;
+    let current = match request_limits(&mut input, &mut lines)
+        .and_then(|r| parse(r).ok_or(ReadError::Unusable))
+    {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = quota.send(Err(e));
+            return None;
+        }
+    };
     let needs_tokens = force_tokens || crate::intel::need_tokens(current.profile);
-    quota.send(current).ok()?;
+    quota.send(Ok(current)).ok()?;
     if !needs_tokens {
         return None;
     }
@@ -412,20 +525,38 @@ pub(super) fn connect() -> Option<std::process::Child> {
 pub fn read(
     force_tokens: bool,
     publish: impl FnOnce(Usage),
-) -> Option<Option<crate::intel::Tokens>> {
-    let mut child = connect()?;
+) -> Result<Option<crate::intel::Tokens>, ReadError> {
+    let mut child = connect().ok_or(ReadError::Start)?;
     let (tx, rx) = mpsc::channel();
     let (stats, extra) = mpsc::channel();
-    let (i, o) = (child.stdin.take()?, child.stdout.take()?);
+    let (i, o) = (
+        child.stdin.take().ok_or(ReadError::Start)?,
+        child.stdout.take().ok_or(ReadError::Start)?,
+    );
     thread::spawn(move || {
         let _ = stats.send(protocol(i, o, tx, force_tokens));
     });
     let result = rx
         .recv_timeout(Duration::from_secs(18))
-        .ok()
+        .map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => ReadError::Timeout,
+            mpsc::RecvTimeoutError::Disconnected => ReadError::Connection,
+        })
+        .and_then(|value| value)
         .map(|current| {
             publish(current);
-            extra.recv_timeout(Duration::from_secs(30)).ok().flatten()
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() || crate::polling::interrupt_stats() {
+                    break extra.try_recv().ok().flatten();
+                }
+                match extra.recv_timeout(left.min(Duration::from_millis(200))) {
+                    Ok(stats) => break stats,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                }
+            }
         });
     let _ = child.kill();
     let _ = child.wait();
@@ -434,7 +565,7 @@ pub fn read(
 #[test]
 fn supports_week_in_either_slot() {
     for key in ["primary", "secondary"] {
-        let v = serde_json::json!({"rateLimits":{key:{"windowDurationMins":10080,"usedPercent":89,"resetsAt":123}}});
+        let v = serde_json::json!({"rateLimits":{key:{"windowDurationMins":10080,"usedPercent":89,"resetsAt":now()+1000}}});
         let u = parse(v).unwrap();
         assert_eq!(u.pct, 11);
         assert!(u.short.is_none());
@@ -446,15 +577,90 @@ fn supports_week_in_either_slot() {
 fn quota_survives_missing_statistics() {
     let (tx, rx) = mpsc::channel();
     let responses = br#"{"id":1,"result":{}}
-{"id":2,"result":{"rateLimits":{"secondary":{"windowDurationMins":10080,"usedPercent":7,"resetsAt":123}}}}
+{"id":2,"result":{"rateLimits":{"secondary":{"windowDurationMins":10080,"usedPercent":7,"resetsAt":4102444800}}}}
 {"id":3,"error":{"code":-32601}}
 "#;
     let mut out = Vec::new();
     assert!(protocol(&mut out, &responses[..], tx, true).is_none());
-    assert_eq!(rx.recv().unwrap().pct, 93);
+    assert_eq!(rx.recv().unwrap().unwrap().pct, 93);
     assert!(String::from_utf8(out)
         .unwrap()
         .contains("account/usage/read"));
+}
+#[test]
+fn only_display_can_reuse_unexpired_quota() {
+    let t = now();
+    let u = parse(serde_json::json!({"rateLimits":{
+        "primary":{"windowDurationMins":300,"usedPercent":30,"resetsAt":t+720},
+        "secondary":{"windowDurationMins":10080,"usedPercent":10,"resetsAt":t+3600}
+    }}))
+    .unwrap();
+    assert_eq!(u.meters(t + 610), Meters::default());
+    assert_eq!(
+        u.display_meters(t + 610),
+        Meters {
+            five: Some(70),
+            week: Some(90)
+        }
+    );
+    assert_eq!(
+        u.display_meters(t + 720),
+        Meters {
+            five: None,
+            week: Some(90)
+        }
+    );
+    assert_eq!(u.display_meters(t + 1810), Meters::default());
+}
+#[test]
+fn expired_reply_is_not_a_success_and_fresh_alias_wins() {
+    let old = serde_json::json!({"windowDurationMins":10080,"usedPercent":99,"resetsAt":now()-10});
+    let current =
+        serde_json::json!({"windowDurationMins":10080,"usedPercent":32,"resetsAt":now()+7200});
+    let bad = serde_json::json!({"rateLimits":{"primary":old}});
+    assert!(parse(bad.clone()).is_none());
+    let u=parse(serde_json::json!({"rateLimitsByLimitId":{"codex":{"primary":old}},"rateLimits":{"primary":current}})).unwrap();
+    assert_eq!(u.meters(now()).week, Some(68));
+    let mut out = Vec::new();
+    let (tx, rx) = mpsc::channel();
+    let wire = format!(
+        "{}\n{}\n",
+        serde_json::json!({"id":1,"result":{}}),
+        serde_json::json!({"id":2,"result":bad})
+    );
+    assert!(protocol(&mut out, wire.as_bytes(), tx, false).is_none());
+    assert_eq!(rx.recv().unwrap().unwrap_err(), ReadError::Unusable);
+}
+#[test]
+fn rpc_failures_have_safe_categories() {
+    for (message, expected) in [
+        ("connection timed out", ReadError::Timeout),
+        ("network unreachable", ReadError::Connection),
+        ("401 Unauthorized", ReadError::Login),
+        ("Too many requests", ReadError::Limited),
+        ("HTTP status 429", ReadError::Limited),
+        ("other service issue", ReadError::Service),
+    ] {
+        let s = serde_json::json!({"id":2,"error":{"message":message}}).to_string();
+        let mut lines = s.as_bytes().lines();
+        assert_eq!(reply(&mut lines, 2).unwrap_err(), expected);
+    }
+}
+#[test]
+fn rpc_status_is_respected_before_retry() {
+    for field in [
+        serde_json::json!({"status":429}),
+        serde_json::json!({"statusCode":"429"}),
+    ] {
+        let e = ReadError::from_rpc(
+            &serde_json::json!({"code":-32000,"message":"request failed","data":field}),
+        );
+        assert_eq!(e, ReadError::Limited);
+        assert!(!e.retry_immediately());
+    }
+    assert!(!ReadError::Unusable.retry_immediately());
+    assert!(!ReadError::Login.retry_immediately());
+    assert!(ReadError::Timeout.retry_immediately());
 }
 #[test]
 fn plus_uses_durations_and_independent_resets() {

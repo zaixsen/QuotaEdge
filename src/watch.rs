@@ -1,6 +1,7 @@
 //! Public reset announcements are advisory. This module never reads account data.
 use super::*;
 pub(super) mod notice;
+mod timing;
 use serde_json::Value;
 use std::{cell::RefCell, fs, time::Instant};
 const URL: &str = "https://gpt-resets.com/api/v1/status";
@@ -22,6 +23,7 @@ enum Event {
     Offline,
     Idle,
     Hint(i64),
+    Promised(i64),
     Scheduled(i64, bool),
     Awaiting,
     Recent(i64),
@@ -30,6 +32,8 @@ enum Event {
 struct Feed {
     event: Event,
     previous: Option<(i64, bool, Option<String>)>,
+    rollout: Option<i64>,
+    last_for_now: bool,
     inferred: bool,
     banked: bool,
     full_pending: bool,
@@ -80,100 +84,15 @@ fn source_id(item: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-// A post can confirm one reset and announce the next. Resolve "tomorrow"
-// against the post's own timestamp and explicit zone, never the polling day.
-fn post_deadline(item: &Value, landed: i64, at: i64) -> Option<i64> {
-    if item["reset_type"] != "full"
-        || item["scope"] != "all"
-        || item["announced"] != true
-        || item["source"]["author"] != "thsottiaux"
-    {
-        return None;
-    }
-    let id = source_id(item)?.parse::<u64>().ok()?;
-    let posted = (((id >> 22) + 1_288_834_974_657) / 1000) as i64;
-    if posted > at || at - posted > 48 * 3600 || posted.abs_diff(landed) > 24 * 3600 {
-        return None;
-    }
-    let text = item["text"].as_str()?.to_ascii_lowercase();
-    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if words.matches("tomorrow").count() != 1
-        || words.contains('?')
-        || words.split(|c: char| !c.is_ascii_alphabetic()).any(|w| {
-            matches!(
-                w,
-                "not"
-                    | "no"
-                    | "never"
-                    | "won"
-                    | "might"
-                    | "maybe"
-                    | "cancelled"
-                    | "canceled"
-                    | "delayed"
-                    | "postponed"
-                    | "banked"
-                    | "cards"
-                    | "card"
-            )
-        })
-    {
-        return None;
-    }
-    let (_, rest) = words.split_once("tomorrow")?;
-    let (promise, time) = rest.rsplit_once("by ")?;
-    let promise = promise.trim();
-    // A single deadline in the last reset's post can be the deadline
-    // of the reset that just arrived early. Require a distinct next event.
-    let another = [
-        "there is another one",
-        "there is another reset",
-        "another reset",
-        "another one",
-    ]
-    .iter()
-    .any(|s| {
-        promise.strip_prefix(s).is_some_and(|tail| {
-            tail.is_empty()
-                || tail == " landing"
-                || tail == " lands"
-                || (tail.starts_with(" to ")
-                    && tail.ends_with(". lands")
-                    && tail.matches('.').count() == 1)
-        })
-    });
-    if !another {
-        return None;
-    }
-    let (clock, zone) = time.trim_end_matches(['.', '!']).rsplit_once(' ')?;
-    let offset = match zone {
-        "pst" => -8 * 3600,
-        "pdt" => -7 * 3600,
-        "utc" => 0,
-        _ => return None,
+fn acknowledged(item: &Value) -> bool {
+    let Some(text) = item["text"].as_str() else {
+        return false;
     };
-    let (hour, period) = clock.split_at_checked(clock.len().checked_sub(2)?)?;
-    let hours = match period {
-        "am" => 0,
-        "pm" => 12,
-        _ => return None,
-    };
-    let (h, m) = hour.trim().split_once(':').unwrap_or((hour.trim(), "00"));
-    if m.len() != 2
-        || !m.bytes().all(|b| b.is_ascii_digit())
-        || !h.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let h = h.parse::<i64>().ok()?;
-    let m = m.parse::<i64>().ok()?;
-    if !(1..=12).contains(&h) || m >= 60 {
-        return None;
-    }
-    let target =
-        ((posted + offset).div_euclid(86400) + 1) * 86400 + (h % 12 + hours) * 3600 + m * 60
-            - offset;
-    (target > landed && target > at).then_some(target)
+    let mut words = text.split_whitespace().filter(|w| !w.starts_with('@'));
+    words
+        .next()
+        .is_some_and(|s| s.trim_matches(['.', '!']).eq_ignore_ascii_case("ok"))
+        && words.next().is_none()
 }
 fn parse(raw: &[u8], at: i64) -> Option<Feed> {
     let root: Value = serde_json::from_slice(raw).ok()?;
@@ -189,11 +108,24 @@ fn parse(raw: &[u8], at: i64) -> Option<Feed> {
     let previous = utc(&last["announced_at"])
         .filter(|t| *t <= at && *t > at - 48 * 3600)
         .map(|t| (t, last["reset_type"] == "banked", source_id(last)));
+    let last_post = previous.as_ref().and_then(|(landed, _, _)| {
+        let post = timing::Post::read(last, at)?;
+        (last["announced"] == true
+            && last["scope"] == "all"
+            && post.posted.abs_diff(*landed) <= 86400)
+            .then_some(post)
+    });
+    let rollout = last_post
+        .as_ref()
+        .and_then(timing::Post::rollout)
+        .map(|v| v.at);
     let make = |item: &Value, event: Event| {
         let post = source_id(item);
         Some(Feed {
             event,
             previous: previous.clone(),
+            rollout,
+            last_for_now: last_post.as_ref().is_some_and(timing::Post::last_for_now),
             inferred: false,
             banked: item["reset_type"] == "banked",
             full_pending: item["reset_type"] == "full"
@@ -204,6 +136,25 @@ fn parse(raw: &[u8], at: i64) -> Option<Feed> {
             observed: utc(&item["observed_at"]).or_else(|| utc(&item["announced_at"])),
             checked,
         })
+    };
+    let inferred = |item: &Value, time: timing::Timing| {
+        let mut feed = make(item, Event::Scheduled(time.at, time.by))?;
+        feed.inferred = true;
+        feed.full_pending = false;
+        Some(feed)
+    };
+    let current = |item: &Value| {
+        let post = timing::Post::read(item, at)?;
+        let time = post.schedule()?;
+        if time.at <= at
+            || previous.as_ref().is_some_and(|(t, _, id)| {
+                time.at <= *t || source_id(item) == *id || post.posted < *t
+            })
+            || rollout == Some(time.at)
+        {
+            return None;
+        }
+        Some(time)
     };
     let s = &d["scheduled_reset"];
     if s.is_object()
@@ -222,28 +173,69 @@ fn parse(raw: &[u8], at: i64) -> Option<Feed> {
                         .any(|w| matches!(w, "by" | "before" | "until")),
                 )
             }
-            None => Event::Hint(at + 1800),
+            None if s["status"] == "awaiting_confirmation" => Event::Awaiting,
+            None => {
+                if let Some(time) = current(s) {
+                    return inferred(s, time);
+                }
+                if s["status"] == "pending" && s["reset_type"] == "full" && source_id(s).is_some() {
+                    Event::Promised(at + 1800)
+                } else {
+                    Event::Hint(at + 1800)
+                }
+            }
         };
         return make(s, event);
     }
     let hint = &d["active_watch"];
-    if hint.is_object() {
-        let until = utc(&hint["expires_at"]).unwrap_or(at + 1800);
-        if until > at {
+    let until = utc(&hint["expires_at"]).unwrap_or(at + 1800);
+    let active = hint.is_object() && until > at;
+    if s.is_null() {
+        // Never let an un-timed reply obscure a real deadline.
+        if active {
+            if let Some(time) = current(hint) {
+                return inferred(hint, time);
+            }
+        }
+        if let (Some(post), Some((landed, _, _))) = (&last_post, &previous) {
+            if let Some(time) = post.next().filter(|v| v.at > at && v.at > *landed) {
+                return inferred(last, time);
+            }
+        }
+        // The tracker sometimes receives the rollout post before it moves it
+        // from active_watch into latest_reset. Keep the same clock in both states.
+        if active {
+            if let Some(post) = timing::Post::read(hint, at)
+                .filter(|p| previous.as_ref().is_none_or(|(t, _, _)| p.posted > *t))
+            {
+                if let Some(t) = post.rollout() {
+                    let mut feed = make(hint, Event::Recent(post.posted))?;
+                    feed.previous = Some((post.posted, false, feed.post.clone()));
+                    feed.rollout = Some(t.at);
+                    feed.last_for_now = post.last_for_now();
+                    feed.full_pending = false;
+                    return Some(feed);
+                }
+                if post.promised() && post.schedule().is_none() {
+                    return make(hint, Event::Promised(until));
+                }
+            }
+        }
+    }
+    if active {
+        // A bare acknowledgement during the rollout is not another reset.
+        let same_rollout = rollout.is_some_and(|due| {
+            !matches!(hint["reset_type"].as_str(), Some("banked"))
+                && acknowledged(hint)
+                && utc(&hint["observed_at"])
+                    .is_some_and(|t| t <= due && last_post.as_ref().is_some_and(|p| t >= p.posted))
+        });
+        if !same_rollout {
             return make(hint, Event::Hint(until));
         }
     }
     if let Some((t, _, _)) = previous.as_ref() {
-        let t = *t;
-        if s.is_null() && hint.is_null() {
-            if let Some(deadline) = post_deadline(last, t, at) {
-                let mut feed = make(last, Event::Scheduled(deadline, true))?;
-                feed.inferred = true;
-                feed.full_pending = false;
-                return Some(feed);
-            }
-        }
-        return make(last, Event::Recent(t));
+        return make(last, Event::Recent(*t));
     }
     // Ignore the statistical forecast. It is not a scheduled reset.
     Some(Feed {
@@ -253,6 +245,33 @@ fn parse(raw: &[u8], at: i64) -> Option<Feed> {
     })
 }
 impl Feed {
+    fn height_at(&self, at: i64) -> i32 {
+        match self.event(at) {
+            Event::Idle | Event::Loading | Event::Offline => 28,
+            _ if self.previous.is_some() && self.rollout.is_some() => 116,
+            _ if self.previous.is_some() => 72,
+            _ => 50,
+        }
+    }
+    fn refresh_at(&self, at: i64) -> Option<i64> {
+        let scheduled = match self.event(at) {
+            Event::Scheduled(t, _) => Some(t),
+            Event::Offline => return None,
+            _ => None,
+        };
+        [scheduled, self.rollout]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > at)
+            .min()
+    }
+    fn row_link(&self, y: i32, at: i64) -> Option<String> {
+        if y < self.height_at(at) - 48 {
+            self.previous.as_ref().and_then(|v| v.2.clone())
+        } else {
+            self.post.clone()
+        }
+    }
     fn full_before(&self, at: i64, weekly: i64) -> Option<(i64, bool)> {
         match self.event(at) {
             Event::Scheduled(t, by) if self.full_pending && !self.banked && t < weekly => {
@@ -267,27 +286,43 @@ impl Feed {
         }
         match self.event {
             Event::Scheduled(t, _) if t <= at => Event::Awaiting,
-            Event::Hint(t) if t <= at => Event::Idle,
+            Event::Hint(t) | Event::Promised(t) if t <= at => self
+                .previous
+                .as_ref()
+                .filter(|(stamp, _, _)| at - *stamp < 48 * 3600)
+                .map_or(Event::Idle, |(stamp, _, _)| Event::Recent(*stamp)),
             Event::Recent(t) if at - t >= 48 * 3600 => Event::Idle,
             _ => self.event.clone(),
         }
     }
+    fn observed_full(&self, observed: Option<i64>) -> Option<i64> {
+        let start = self.previous.as_ref()?.0;
+        let end = self.rollout?;
+        observed.filter(|t| *t >= start && *t <= end)
+    }
     fn lines(&self) -> (String, String, String) {
+        self.lines_at(now())
+    }
+    fn lines_at(&self, at: i64) -> (String, String, String) {
         let kind = if self.banked { "发卡" } else { "重置" };
         let source = if self.post.is_some() {
             "Tibo 原帖  ↗"
         } else {
             "查看来源  ↗"
         };
-        match self.event(now()) {
+        match self.event(at) {
             Event::Scheduled(t, by) => (
                 format!("下次{kind}"),
                 format!("{}{}", if by { "最晚 " } else { "预计 " }, local(t)),
                 eta(t),
             ),
             Event::Awaiting => (format!("{kind}预告"), "等待确认".into(), source.into()),
-            Event::Hint(_) => (format!("{kind}线索"), "时间待定".into(), source.into()),
-            Event::Recent(_) => ("下次重置".into(), "暂无明确预告".into(), source.into()),
+            Event::Promised(_) => ("下次重置".into(), "已预告 · 时间待定".into(), source.into()),
+            Event::Hint(_) => (format!("{kind}线索"), "未公布时间".into(), source.into()),
+            Event::Recent(_) if self.last_for_now => {
+                ("原帖说明".into(), "近期最后一轮".into(), source.into())
+            }
+            Event::Recent(_) => ("下一轮".into(), "尚未公布".into(), source.into()),
             Event::Loading => ("额外重置".into(), "正在查询…".into(), String::new()),
             Event::Offline => ("额外重置".into(), "暂时无法获取".into(), "稍后重试".into()),
             Event::Idle => ("额外重置".into(), "暂无新预告".into(), String::new()),
@@ -305,14 +340,14 @@ pub fn full_before(at: i64, weekly: i64) -> Option<(i64, bool)> {
     }
     VIEW.with(|v| v.borrow().full_before(at, weekly))
 }
-pub fn post_estimate(at: i64, weekly: i64) -> Option<i64> {
+pub fn post_estimate(at: i64, weekly: i64) -> Option<(i64, bool)> {
     if !enabled() {
         return None;
     }
     VIEW.with(|v| {
         let f = v.borrow();
         match f.event(at) {
-            Event::Scheduled(t, _) if f.inferred && t < weekly => Some(t),
+            Event::Scheduled(t, by) if f.inferred && !f.banked && t < weekly => Some((t, by)),
             _ => None,
         }
     })
@@ -321,14 +356,7 @@ pub fn height() -> i32 {
     if !enabled() {
         return 0;
     }
-    VIEW.with(|f| {
-        let f = f.borrow();
-        match f.event(now()) {
-            Event::Idle | Event::Loading | Event::Offline => 28,
-            _ if f.previous.is_some() => 72,
-            _ => 50,
-        }
-    })
+    VIEW.with(|v| v.borrow().height_at(now()))
 }
 pub fn init(h: HWND) {
     ON.set(path().join("watch-resets").exists());
@@ -382,6 +410,7 @@ pub unsafe fn receive(h: HWND) {
             let state = match feed.event {
                 Event::Scheduled(..) => "scheduled",
                 Event::Hint(_) => "hint",
+                Event::Promised(_) => "promised",
                 Event::Awaiting => "awaiting",
                 Event::Recent(_) => "recent",
                 Event::Idle => "idle",
@@ -393,16 +422,16 @@ pub unsafe fn receive(h: HWND) {
             );
             // A transient lookup failure must not erase a still-fresh deadline.
             let keep = VIEW.with(|f| {
-                matches!(
-                    f.borrow().event(now()),
-                    Event::Scheduled(..) | Event::Awaiting
-                )
+                let old = f.borrow();
+                matches!(old.event(now()), Event::Scheduled(..) | Event::Awaiting)
             });
-            if feed.event == Event::Offline && keep {
+            if feed.event == Event::Offline
+                && (keep || VIEW.with(|v| v.borrow().refresh_at(now()).is_some()))
+            {
                 return;
             }
             KillTimer(h, DEADLINE);
-            if let Event::Scheduled(t, _) = feed.event {
+            if let Some(t) = feed.refresh_at(now()) {
                 let delay = t - now();
                 if (1..=1800).contains(&delay) {
                     SetTimer(h, DEADLINE, delay as u32 * 1000 + 100, None);
@@ -419,21 +448,36 @@ pub unsafe fn receive(h: HWND) {
 }
 pub unsafe fn deadline(h: HWND) {
     KillTimer(h, DEADLINE);
-    if enabled() && VIEW.with(|f| matches!(f.borrow().event(now()), Event::Awaiting)) {
-        refresh(h);
-        poll(h);
+    if enabled() {
+        let at = now();
+        let due = VIEW.with(|v| {
+            let f = v.borrow();
+            matches!(f.event(at), Event::Awaiting)
+                || f.rollout.is_some_and(|t| t <= at && at - t < 1800)
+        });
+        if due {
+            refresh(h);
+            poll(h);
+        }
+        // A distinct second reset may follow the current rollout.
+        if let Some(t) = VIEW.with(|v| v.borrow().refresh_at(at)) {
+            if (1..=1800).contains(&(t - at)) {
+                SetTimer(h, DEADLINE, ((t - at) * 1000 + 100) as u32, None);
+            }
+        }
     }
 }
-pub(super) unsafe fn draw(c: &Canvas, p: &Palette, y: i32) {
+pub(super) unsafe fn draw(c: &Canvas, p: &Palette, y: i32, last_full: Option<i64>) {
     let size = height();
     if size == 0 {
         return;
     }
     let (title, value, extra) = VIEW.with(|v| v.borrow().lines());
     c.rect(14, y, 206, 1, 0, p.line);
-    if size == 72 {
+    if size >= 72 {
         VIEW.with(|v| {
-            if let Some((t, banked, _)) = &v.borrow().previous {
+            let feed = v.borrow();
+            if let Some((t, banked, _)) = &feed.previous {
                 c.text(
                     14,
                     y + 2,
@@ -442,13 +486,27 @@ pub(super) unsafe fn draw(c: &Canvas, p: &Palette, y: i32) {
                     400,
                     p.dim,
                     0,
-                    if *banked {
+                    if feed.rollout.is_some() {
+                        "已宣布重置"
+                    } else if *banked {
                         "上次发卡"
                     } else {
                         "上次重置"
                     },
                 );
                 c.text(87, y + 2, 133, 12, 500, p.dim, DT_RIGHT, &local(*t));
+                if let Some(due) = feed.rollout {
+                    c.text(14, y + 24, 80, 12, 500, p.dim, 0, "最晚同步");
+                    c.text(94, y + 24, 126, 12, 600, p.ink, DT_RIGHT, &local(due));
+                    let seen = feed.observed_full(last_full);
+                    let (text, ink) = match seen {
+                        Some(t) => (format!("{} 回满 100%", &local(t)[6..]), p.link),
+                        None if due > now() => ("同步中，待确认".into(), p.dim),
+                        None => ("暂无回满记录".into(), p.dim),
+                    };
+                    c.text(14, y + 46, 80, 12, 500, p.dim, 0, "本机观测");
+                    c.text(94, y + 46, 126, 12, 600, ink, DT_RIGHT, &text);
+                }
             }
         });
     }
@@ -487,16 +545,8 @@ pub(super) unsafe fn draw(c: &Canvas, p: &Palette, y: i32) {
         &right,
     );
 }
-pub unsafe fn open(source: bool, previous: bool) {
-    let previous = previous && height() == 72;
-    let id = VIEW.with(|f| {
-        let f = f.borrow();
-        if previous {
-            f.previous.as_ref().and_then(|v| v.2.clone())
-        } else {
-            f.post.clone()
-        }
-    });
+pub unsafe fn open(source: bool, row_y: i32) {
+    let id = VIEW.with(|f| f.borrow().row_link(row_y, now()));
     open_link(id, source)
 }
 unsafe fn open_link(id: Option<String>, source: bool) {
@@ -540,6 +590,181 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn clock_on_a_hint_uses_post_date_and_its_own_zone() {
+        let t = utc(&json!("2026-12-30T01:45:00Z")).unwrap();
+        let end = utc(&json!("2026-12-30T02:00:00Z")).unwrap();
+        let read = |text: &str| {
+            parse(&serde_json::to_vec(&json!({"data":{
+            "scheduled_reset":null,
+            "active_watch":{"author":"thsottiaux","reset_type":"full","observed_at":"2026-12-30T01:37:03Z",
+                "expires_at":"2026-12-31T01:40:43Z","tweet_url":"https://x.com/thsottiaux/status/2138086935554113935",
+                "text":text}
+        }})).unwrap(),t).unwrap()
+        };
+        let current = read("Will be propagated by 6pm PST.");
+        assert_eq!(current.rollout, Some(end));
+        assert!(!current.inferred);
+        assert_eq!(current.full_before(t, end + 86400), None);
+        assert_eq!(
+            read("Reset at 02:00 UTC").event(t),
+            Event::Scheduled(end, false)
+        );
+        assert_eq!(
+            read("Reset by 7 pm PDT").event(t),
+            Event::Scheduled(end, true)
+        );
+        assert_eq!(
+            read("Reset tomorrow at 6 pm PST").event(t),
+            Event::Scheduled(end + 86400, false)
+        );
+        assert_eq!(
+            read("Reset at 6 PM PST tomorrow").event(t),
+            Event::Scheduled(end + 86400, false)
+        );
+        assert!(matches!(read("OK").event(t), Event::Hint(_)));
+        let promise = read("@someone We will reset again tomorrow");
+        assert!(matches!(promise.event(t), Event::Promised(_)));
+        assert_eq!(promise.lines_at(t).1, "已预告 · 时间待定");
+        assert_eq!(promise.refresh_at(t), None);
+        assert_eq!(promise.full_before(t, t + 7 * 86400), None);
+        assert!(!promise.inferred);
+        for msg in [
+            "We will not reset",
+            "Maybe we will reset",
+            "We will reset again tomorrow?",
+            "We will reset at 4pm PST.",
+        ] {
+            assert!(matches!(read(msg).event(t), Event::Hint(_)), "{msg}");
+        }
+        assert!(matches!(read("Reset at 12pm PST").event(t), Event::Hint(_)));
+    }
+    #[test]
+    fn rollout_is_not_a_second_reset_or_a_watch_expiration() {
+        let t = utc(&json!("2026-12-30T01:45:00Z")).unwrap();
+        let end = utc(&json!("2026-12-30T02:00:00Z")).unwrap();
+        let after = end + 4 * 3600;
+        let mut sample = json!({"data":{
+            "scheduled_reset":null,
+            "latest_reset":{"announced":true,"reset_type":"full","scope":"all",
+                "announced_at":"2026-12-30T01:37:03Z",
+                "source":{"author":"thsottiaux","url":"https://x.com/thsottiaux/status/2138086935554113935"},
+                "text":"OK. We're going, will be propagated by 6pm PST. Last one for a bit."},
+            "active_watch":{"author":"thsottiaux","reset_type":"full","observed_at":"2026-12-30T01:40:43Z",
+                "expires_at":"2026-12-31T01:40:43Z","tweet_url":"https://x.com/thsottiaux/status/2138087855608275015",
+                "text":"@somebody ok"},
+            "forecast":{"by":"2027-01-06T06:00:00Z"}
+        }});
+        let read = |sample: &Value, at| parse(&serde_json::to_vec(sample).unwrap(), at).unwrap();
+        let first = read(&sample, t);
+        assert_eq!(first.refresh_at(t), Some(end));
+        assert_eq!(first.full_before(t, end + 86400), None);
+        assert!(!first.inferred);
+        let f = read(&sample, after);
+        assert_eq!(f.rollout, Some(end));
+        assert_eq!(f.height_at(after), 116);
+        assert!(f.last_for_now);
+        assert_eq!(f.lines_at(after).1, "近期最后一轮");
+        assert_eq!(f.observed_full(Some(t)), Some(t));
+        assert_eq!(f.observed_full(Some(t - 3600)), None);
+        assert_eq!(f.observed_full(Some(end + 1)), None);
+        assert_eq!(f.observed_full(None), None);
+        assert_eq!(f.refresh_at(after), None);
+        assert!(matches!(f.event(after), Event::Recent(_)));
+        assert_eq!(f.post.as_deref(), Some("2138086935554113935"));
+        assert_eq!(f.row_link(31, after), f.post);
+        assert_eq!(f.full_before(after, after + 86400), None);
+        let hint = &mut sample["data"]["active_watch"];
+        hint["context_text"] = json!("Reset by 9pm PST");
+        hint["text"] = json!("Looking into it");
+        let f = read(&sample, t);
+        assert!(matches!(f.event(t), Event::Hint(_)));
+        assert_eq!(f.row_link(31, t).as_deref(), Some("2138086935554113935"));
+        assert_eq!(f.row_link(52, t).as_deref(), Some("2138086935554113935"));
+        assert_eq!(f.row_link(74, t).as_deref(), Some("2138087855608275015"));
+        sample["data"]["active_watch"]["text"] = json!("Next reset by 7:30 pm PST. Thanks!");
+        let timed = read(&sample, t);
+        assert!(timed.inferred);
+        assert_eq!(timed.event(t), Event::Scheduled(end + 5400, true));
+        assert_eq!(timed.refresh_at(t), Some(end));
+        assert_eq!(timed.refresh_at(end), Some(end + 5400));
+        assert!(matches!(read(&sample, after).event(after), Event::Hint(_)));
+        for phrase in [
+            "No reset at 7pm PST",
+            "Reset at 7pm",
+            "Reset at 4pm PST",
+            "Reset at 7pm PST?",
+            "Reset at 7pm PST or 8pm PST",
+        ] {
+            sample["data"]["active_watch"]["text"] = json!(phrase);
+            assert!(matches!(read(&sample, t).event(t), Event::Hint(_)));
+        }
+        sample["data"]["scheduled_reset"] =
+            json!({"status":"pending","scheduled_for":"2026-12-30T05:00:00Z"});
+        assert_eq!(
+            read(&sample, t).event(t),
+            Event::Scheduled(end + 3 * 3600, false)
+        );
+    }
+    #[test]
+    #[ignore]
+    fn replay_public_feed() {
+        let Some(path) = std::env::var_os("QUOTA_PUBLIC_FEED") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let at = utc(&v["meta"]["generated_at"]).unwrap();
+        let f = parse(&bytes, at).unwrap();
+        println!("labels={:?}", f.lines_at(at));
+        println!(
+            "event={:?} announced={:?} rollout={:?} future_schedule={:?}",
+            f.event(at),
+            f.previous.as_ref().map(|v| local(v.0)),
+            f.rollout.map(local),
+            f.refresh_at(at).map(local)
+        );
+    }
+    #[test]
+    fn original_post_applies_only_to_a_fresh_earlier_budget() {
+        let at = now();
+        let deadline = at + 3600;
+        let mut u = data::parse(json!({"rateLimits":{"primary":{
+            "windowDurationMins":10080,"usedPercent":5,"resetsAt":at+6*86400
+        }},"rateLimitResetCredits":{"availableCount":0}}))
+        .unwrap();
+        u.report.budget = 4;
+        let old_on = ON.replace(true);
+        let old_view = VIEW.replace(Feed {
+            event: Event::Scheduled(deadline, true),
+            checked: at,
+            inferred: true,
+            ..Default::default()
+        });
+        let p = intel::closing_plan(&u, at).unwrap();
+        assert!(p.inferred && p.extra && p.by);
+        assert_eq!(p.deadline, deadline);
+        assert_eq!(p.today + p.reserve, 95);
+        assert_eq!(overview::inline(&u), format!("按推算今日可用{}%", p.today));
+        assert_eq!(u.report.budget, 4);
+        assert!(!check_before_card(at));
+        assert!(!upcoming(u.reset));
+        assert!(post_estimate(at, deadline).is_none());
+        assert!(post_estimate(deadline, u.reset).is_none());
+        ON.set(false);
+        assert!(intel::closing_plan(&u, at).is_none());
+        ON.set(true);
+        VIEW.with(|v| v.borrow_mut().banked = true);
+        assert!(intel::closing_plan(&u, at).is_none());
+        VIEW.with(|v| {
+            let mut f = v.borrow_mut();
+            f.banked = false;
+            f.checked = at - 1801;
+        });
+        assert!(intel::closing_plan(&u, at).is_none());
+        VIEW.set(old_view);
+        ON.set(old_on);
+    }
+    #[test]
     #[ignore]
     fn next_reset_preview() {
         let at = now();
@@ -561,7 +786,7 @@ mod tests {
         let old_data = DATA.lock().unwrap().replace(usage);
         let old_theme = LIGHT.swap(false, Relaxed);
         assert_eq!(height(), 72);
-        assert_eq!(post_estimate(at, at + 3 * 86400), Some(next));
+        assert_eq!(post_estimate(at, at + 3 * 86400), Some((next, true)));
         assert_eq!(full_before(at, at + 3 * 86400), None);
         assert!(!check_before_card(next - 1800));
         assert!(!upcoming(at + 3 * 86400));
@@ -572,6 +797,28 @@ mod tests {
             std::fs::write(
                 "target/next-reset-demo.bgra",
                 pixels
+                    .iter()
+                    .flat_map(|p| p.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            // A second, synthetic example for the documentation. Do not read
+            // the real account history or the live announcement feed here.
+            VIEW.set(Feed {
+                event: Event::Recent(last),
+                previous: Some((last, false, None)),
+                checked: at,
+                rollout: Some(last + 30 * 60),
+                last_for_now: true,
+                ..Default::default()
+            });
+            DATA.lock().unwrap().as_mut().unwrap().report.last_full = Some(last + 11 * 60);
+            assert_eq!(height(), 116);
+            let example = smooth::pixels(dc, 2 * TIP_WIDTH, 2 * tip_height(), 192, true);
+            assert_eq!(example.len(), (4 * TIP_WIDTH * tip_height()) as usize);
+            std::fs::write(
+                "target/rollout-demo.bgra",
+                example
                     .iter()
                     .flat_map(|p| p.to_le_bytes())
                     .collect::<Vec<_>>(),
@@ -604,6 +851,10 @@ mod tests {
             Event::Scheduled(due, true)
         );
         assert!(matches!(read(&sample, due).event(due), Event::Recent(_)));
+        let mut with_reply = sample.clone();
+        with_reply["data"]["active_watch"] =
+            json!({"text":"ok","expires_at":"2026-12-28T03:00:00Z"});
+        assert_eq!(read(&with_reply, at).event(at), Event::Scheduled(due, true));
         assert_eq!(read(&sample, due - 1).event(due), Event::Awaiting);
         for text in [
             "Reset landing tomorrow by 4pm PST.",

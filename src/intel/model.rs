@@ -168,6 +168,9 @@ fn analyze_until(samples: &[Sample], last: Sample, tokens: Option<Tokens>, end: 
         // rollover or explicit pause still breaks the series. Even a correction
         // to 100% must not count the same drop twice within the same cycle.
         let reset = a.reset.abs_diff(b.reset) > 2 || b.at >= a.reset;
+        if !gap && b.boundary == Boundary::Normal && reset && a.pct < 100 && b.pct == 100 {
+            r.last_full = Some(b.at);
+        }
         if gap || reset || b.boundary == Boundary::Pause {
             r.observed.recent = Default::default();
         }

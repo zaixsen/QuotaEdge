@@ -45,7 +45,14 @@ fn compact_lead(m: u32) -> String {
 }
 pub fn inline(u: &Usage) -> String {
     if intel::stale(u) {
-        return "请刷新".into();
+        return if polling::queued() {
+            "已排队刷新"
+        } else if BUSY.load(Relaxed) {
+            "正在刷新…"
+        } else {
+            "等待自动重试"
+        }
+        .into();
     }
     if redeem::ticket(u, now()).is_some()
         && !matches!(intel::plan(u, now()), Some(intel::Plan::Pace { .. }))
@@ -59,7 +66,13 @@ pub fn inline(u: &Usage) -> String {
         return p.inline();
     }
     if let Some(p) = intel::closing_plan(u, now()) {
-        let prefix = if p.extra { "按预告" } else { "" };
+        let prefix = if p.inferred {
+            "按推算"
+        } else if p.extra {
+            "按预告"
+        } else {
+            ""
+        };
         return format!("{prefix}今日可用{}%", p.today);
     }
     format!("{} · 今日{}%", intel::state(u), u.report.budget)
@@ -106,7 +119,11 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
             false,
             p.dim,
             DT_CENTER,
-            "暂未读取到额度",
+            if FAILED.load(Relaxed) {
+                polling::hint()
+            } else {
+                "正在读取额度…"
+            },
         );
         text(20, 234, W - 40, 13, true, p.link, DT_CENTER, "点击这里刷新");
         return;
@@ -114,11 +131,8 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
     let r = &u.report;
     let stale = intel::stale(u);
     let at = now();
-    let meters = if stale {
-        data::Meters::default()
-    } else {
-        u.meters(at)
-    };
+    let meters = u.display_meters(at);
+    let cached = stale && meters.focus().is_some();
     let only_short = !stale && meters.week.is_none();
     let automatic = (!stale).then(|| redeem::ticket(u, at)).flatten();
     let plan = if stale || only_short {
@@ -148,7 +162,11 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
         false,
         p.dim,
         DT_RIGHT,
-        &format!("{} 更新", local(u.updated)),
+        &format!(
+            "{} {}",
+            local(u.updated),
+            if stale { "上次成功" } else { "更新" }
+        ),
     );
     c.rect(18, 50, 352, 122, 18, fill);
     for (x, title, pct, win) in [
@@ -157,7 +175,9 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
     ] {
         c.dial(x, 81, 46, pct);
         text(x + 32, 57, 112, 13, true, p.ink, 0, title);
-        let status = if stale {
+        let status = if cached && pct.is_some() {
+            "上次读数 · 待更新".into()
+        } else if stale && win.is_some() {
             "等待刷新".into()
         } else {
             gauges::reset_label(win, at)
@@ -202,7 +222,9 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
                 _ if closing.is_some() => {
                     let c = closing.unwrap();
                     (
-                        if c.extra {
+                        if c.inferred {
+                            "按推算今日可用"
+                        } else if c.extra {
                             "按预告今日可用"
                         } else {
                             "今日还可用"
@@ -479,7 +501,9 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
     let guide = if let Some(c) = closing {
         let day = if c.tomorrow { "明天" } else { "今天" };
         let time = &local(c.deadline)[6..];
-        let kind = if c.extra {
+        let kind = if c.inferred {
+            "原帖推算重置"
+        } else if c.extra {
             "额外重置预告"
         } else {
             "周额度重置"
@@ -546,7 +570,7 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
     let heading_y = if scenarios.is_some() { 357 } else { 361 };
     text(31, heading_y, 95, 14, true, color, 0, heading);
     let pred = if stale {
-        "数据过期，请刷新".into()
+        polling::hint().into()
     } else if let Some((_, summary, _)) = &guide {
         summary.clone()
     } else if u.pct == 0 {
@@ -601,7 +625,9 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
         false,
         p.dim,
         0,
-        &if stale {
+        &if cached {
+            "正在显示上次读数，已暂停预测和自动用卡。".into()
+        } else if stale {
             "正在等待有效的额度数据。".into()
         } else if let Some((_, _, advice)) = guide {
             advice
@@ -613,10 +639,13 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
         "预测暂不可用".into()
     } else if only_short {
         "等待可用的周额度数据".into()
-    } else if let Some(t) = watch::post_estimate(at, u.reset) {
-        format!("下次额外重置 · 推算最晚 {}", local(t))
+    } else if closing.is_some_and(|c| c.inferred) {
+        format!("到账待确认 · 无额外重置时今日 {}%", r.budget)
     } else if closing.is_some_and(|c| c.extra) {
         format!("预告待兑现 · 常规周预算今日 {}%", r.budget)
+    } else if let Some((t, by)) = watch::post_estimate(at, u.reset) {
+        let qualifier = if by { "最晚" } else { "" };
+        format!("下次额外重置 · 推算{qualifier} {}", local(t))
     } else if closing.is_some() {
         "按本周余额与重置时间安排".into()
     } else if matches!(plan, Some(intel::Plan::Pace { .. })) {
@@ -664,7 +693,9 @@ unsafe fn paint(c: &Canvas, u: Option<&Usage>, tab: Tab) {
         true,
         p.link,
         DT_CENTER,
-        if BUSY.load(Relaxed) {
+        if polling::queued() {
+            "已排队"
+        } else if BUSY.load(Relaxed) {
             "刷新中"
         } else {
             "刷新"
@@ -725,7 +756,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             } else if (y > 437 && x >= 230)
                 || ((210..260).contains(&y) && DATA.lock().unwrap().is_none())
             {
-                refresh_usage(bar, true);
+                polling::manual(bar, true);
                 render(h)
             } else if (174..=212).contains(&y) && (152..=370).contains(&x) {
                 MODE.set(Tab::at(x));
@@ -802,7 +833,8 @@ pub unsafe fn show(bar: HWND) {
     }
     MODE.set(
         if DATA.lock().unwrap().as_ref().is_some_and(|u| {
-            u.report.daily.iter().flatten().count() < 2
+            intel::closing_plan(u, now()).is_none()
+                && u.report.daily.iter().flatten().count() < 2
                 && u.report.recovered == 0
                 && u.report.unassigned == 0
                 && u.report.skipped == 0

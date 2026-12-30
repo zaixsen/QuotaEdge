@@ -10,16 +10,16 @@ pub(super) struct Readout {
 }
 pub(super) fn readout() -> Readout {
     let state = DATA.lock().unwrap();
-    let meters = state.as_ref().map(|u| u.meters(now())).unwrap_or_default();
-    let failed = FAILED.load(Relaxed) || (state.is_some() && meters.focus().is_none());
-    Readout {
-        meters: if failed {
-            data::Meters::default()
-        } else {
-            meters
-        },
-        failed,
-    }
+    let at = now();
+    let meters = state
+        .as_ref()
+        .map(|u| u.display_meters(at))
+        .unwrap_or_default();
+    let failed = FAILED.load(Relaxed)
+        || state
+            .as_ref()
+            .is_some_and(|u| at - u.updated > 600 || meters.focus().is_none());
+    Readout { meters, failed }
 }
 pub unsafe fn pixels(dc: HDC, width: i32, height: i32, dpi: i32, detail: bool) -> Vec<u32> {
     let view = (!detail).then(readout);

@@ -1,5 +1,5 @@
 Unicode True
-!define VERSION "1.6.1"
+!define VERSION "1.7.0"
 !include "FileFunc.nsh"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Quota Edge"

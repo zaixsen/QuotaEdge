@@ -233,7 +233,7 @@ pub unsafe fn tick(h: HWND) {
         }
     }
     P.set(p);
-    if p.frame() != before {
+    if p.frame() != before && !dragon::cheering() {
         smooth::draw(h, false);
     }
 }

@@ -309,6 +309,63 @@ fn require_persistent_risk_across_refreshes() {
 }
 
 #[test]
+fn full_observation_needs_a_visible_transition_and_new_cycle() {
+    let t = noon();
+    let old = point(t, 34, t + DAY);
+    let full = point(t + 300, 100, t + 7 * DAY);
+    let next = point(t + 600, 99, full.reset);
+    assert_eq!(run(&[old, full, next]).last_full, Some(t + 300));
+    assert_eq!(run(&[full, next]).last_full, None);
+    assert_eq!(
+        run(&[
+            old,
+            Sample {
+                boundary: Boundary::Gap,
+                ..full
+            }
+        ])
+        .last_full,
+        None
+    );
+    assert_eq!(
+        run(&[
+            old,
+            Sample {
+                reset: old.reset + 1,
+                ..full
+            }
+        ])
+        .last_full,
+        None
+    );
+    assert_eq!(
+        run(&[
+            old,
+            Sample {
+                at: t + 1800,
+                ..full
+            }
+        ])
+        .last_full,
+        None
+    );
+}
+#[test]
+fn early_extra_reset_without_morning_history_offers_full_balance() {
+    let at = noon() + 4 * H;
+    let last = point(at, 95, at + 6 * DAY);
+    let mut u = usage(last, Report::default());
+    u.report.budget = 4;
+    let next = at + 16 * H;
+    let p = closing_at(&u, at, Some((next, true))).unwrap();
+    assert_eq!((p.today, p.reserve), (95, 0));
+    assert_eq!(u.report.budget, 4);
+    assert_eq!(u.reset, last.reset);
+    let later = closing_at(&u, at, Some((next + 4 * H, true))).unwrap();
+    assert!(later.reserve > 0 && later.reserve + later.today == 95);
+    assert!(closing_at(&u, at, Some((at - 1, true))).is_none());
+}
+#[test]
 fn tomorrow_reset_uses_only_the_pre_reset_part_of_tomorrow() {
     let t = noon();
     let end = t + 6 * DAY;

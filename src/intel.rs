@@ -124,6 +124,8 @@ pub struct Report {
     observed: model::Observations,
     pub hour: Option<i64>,
     pub minutes: i64,
+    // Observed transition in this profile, not an inferred server event.
+    pub last_full: Option<i64>,
     pub budget: i64,
     pub days: usize,
     pub demand: Option<f64>,
@@ -212,6 +214,7 @@ pub struct ClosingPlan {
     pub deadline: i64,
     pub tomorrow: bool,
     pub extra: bool,
+    pub inferred: bool,
     pub by: bool,
 }
 pub fn closing_plan(u: &Usage, at: i64) -> Option<ClosingPlan> {
@@ -224,9 +227,16 @@ pub fn closing_plan(u: &Usage, at: i64) -> Option<ClosingPlan> {
     {
         return None;
     }
-    closing_at(u, at, watch::full_before(at, u.reset))
+    // Only the spending recommendation can fall back to a time inferred
+    // from a post. Keep the account deadline and redemption logic intact.
+    let official = watch::full_before(at, u.reset);
+    let deadline = official.or_else(|| watch::post_estimate(at, u.reset));
+    let mut result = closing_at(u, at, deadline)?;
+    result.inferred = result.extra && official.is_none();
+    Some(result)
 }
 fn closing_at(u: &Usage, at: i64, extra: Option<(i64, bool)>) -> Option<ClosingPlan> {
+    let extra = extra.filter(|&(t, _)| at < t && t < u.reset);
     let (deadline, by) = extra.unwrap_or((u.reset, false));
     let now_local = wall(at);
     let end = wall(deadline);
@@ -239,7 +249,12 @@ fn closing_at(u: &Usage, at: i64, extra: Option<(i64, bool)>) -> Option<ClosingP
         let seconds = end % DAY;
         model::reserve(&u.report, today, seconds)
             .unwrap_or_else(|| {
-                // Without comparable mornings, prorate by the actual time left.
+                // For early bonus resets, offer the full balance conditionally
+                // on having no early work. Don't count sleep as working time.
+                if extra.is_some() && seconds <= 8 * 3600 {
+                    return 0;
+                }
+                // For later resets, prorate when there are too few similar mornings.
                 (u.pct as f64 * seconds as f64 / (DAY - now_local % DAY + seconds) as f64).round()
                     as i64
             })
@@ -253,6 +268,7 @@ fn closing_at(u: &Usage, at: i64, extra: Option<(i64, bool)>) -> Option<ClosingP
         deadline,
         tomorrow,
         extra: extra.is_some(),
+        inferred: false,
         by,
     })
 }
@@ -573,7 +589,9 @@ pub fn update(u: &mut Usage, append: bool) {
     report.confirm_risk(at, prior_risk);
     report.saved = saved;
     u.report = report;
-    if !append || !alerts() || stale(u) {
+    // This new sample has not replaced DATA yet. FAILED describes the old
+    // observation until publication; the UI checks it again before delivery.
+    if !append || !alerts() || u.meters(now()).focus().is_none() {
         return;
     }
     if let (Some(id), Some((key, _, _))) = (u.profile, alert(u)) {

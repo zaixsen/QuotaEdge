@@ -11,7 +11,7 @@ pub fn reset_label(window: Option<Window>, at: i64) -> String {
     }
 }
 pub fn tray_text(u: &Usage, at: i64) -> String {
-    let meters = u.meters(at);
+    let meters = u.display_meters(at);
     let mut label = String::from("Quota Edge");
     for (title, position, pct, window) in [
         ("5 小时", "外环 · ", meters.five, u.short),
@@ -95,7 +95,7 @@ impl Canvas {
             (64, "5 小时", meters.five, u.short),
             (170, "本周", meters.week, u.week()),
         ] {
-            self.dial(x, 73, 54, if failed { None } else { value });
+            self.dial(x, 73, 54, value);
             let label = if meters.dual() {
                 let positions = if RING.load(Relaxed) {
                     ["外环", "内环"]
@@ -108,8 +108,10 @@ impl Canvas {
             };
             self.text(x - 52, 102, 104, 12, 600, p.ink, DT_CENTER, &label);
             let time = window.and_then(|v| v.reset).filter(|t| *t > at);
-            let countdown = if failed {
-                "请刷新".to_string()
+            let countdown = if failed && value.is_none() {
+                "等待更新".to_string()
+            } else if failed {
+                "缓存 · 待刷新".to_string()
             } else if let Some(t) = time {
                 let min = (t - at + 59) / 60;
                 if min >= 1440 {

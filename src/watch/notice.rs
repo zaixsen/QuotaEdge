@@ -103,12 +103,25 @@ fn message(feed: &Feed, at: i64) -> Option<Notice> {
         Event::Recent(t) => (
             format!("record-{t}"),
             format!("Codex {kind}消息"),
-            format!("{} 有新记录，请核对账户额度", local(t)),
+            match feed.rollout {
+                Some(end) if end > at => format!("本轮最晚 {} 同步，到账以余额为准", local(end)),
+                Some(end) => format!("本轮同步截止 {} 已过，请核对余额", local(end)),
+                None => format!("{} 有新记录，请核对账户额度", local(t)),
+            },
+        ),
+        Event::Promised(_) => (
+            format!("promise-{}", feed.observed.unwrap_or(0)),
+            "Codex 重置已预告".into(),
+            "已宣布将重置额度，具体时间待定。".into(),
         ),
         Event::Hint(_) => (
             format!("hint-{}", feed.observed.unwrap_or(0)),
             format!("Codex {kind}线索"),
-            "有新的公开消息，时间尚未确定".into(),
+            if feed.rollout.is_some() && !feed.banked {
+                "后续线索未公布下一次重置时间".into()
+            } else {
+                "有新的公开消息，时间尚未确定".into()
+            },
         ),
         _ => return None,
     };
@@ -362,6 +375,18 @@ unsafe fn show(bar: HWND, n: Notice) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_rollout_notice_does_not_promise_a_second_reset() {
+        let at = now();
+        let f = Feed {
+            event: Event::Recent(at - 10),
+            rollout: Some(at + 900),
+            ..Default::default()
+        };
+        let n = message(&f, at).unwrap();
+        assert!(n.body.contains("本轮最晚") && n.body.contains(&local(at + 900)));
+        assert!(message(&f, at + 1000).unwrap().body.contains("已过"));
+    }
     #[test]
     fn suppress_history_repeat_and_offline() {
         let at = now();

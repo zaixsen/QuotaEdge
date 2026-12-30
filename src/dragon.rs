@@ -9,7 +9,19 @@ thread_local! {
     static FX:Cell<Option<(Instant,u8)>>=const{Cell::new(None)};
 }
 pub static ANIMATE: AtomicBool = AtomicBool::new(true);
-const LENGTHS: [u64; 4] = [600, 1000, 1260, 1680];
+const CHEER: u8 = 4;
+const LENGTHS: [u64; 5] = [600, 1000, 1260, 1680, cheer::DURATION_MS];
+pub fn cheering() -> bool {
+    FX.get().is_some_and(|(start, k)| {
+        k == CHEER && start.elapsed().as_millis() < cheer::DURATION_MS as u128
+    })
+}
+pub unsafe fn celebrate(h: HWND) {
+    pulse(h, CHEER);
+    if cheering() {
+        smooth::draw(h, false);
+    }
+}
 pub unsafe fn sync(h: HWND) {
     KillTimer(h, 8);
     KillTimer(h, 9);
@@ -53,11 +65,23 @@ pub unsafe fn pulse(h: HWND, kind: u8) {
     if !ANIMATE.load(Relaxed) || !PET.load(Relaxed) || IsWindowVisible(h) == 0 {
         return;
     }
+    if kind != CHEER && cheering() {
+        return;
+    }
     if kind == 0 && FX.get().is_some_and(|(_, k)| k != 3) {
         return;
     }
     FX.set(Some((Instant::now(), kind)));
-    SetTimer(h, 6, if kind == 3 { 40 } else { 32 }, None);
+    SetTimer(
+        h,
+        6,
+        match kind {
+            3 => 40,
+            CHEER => 30,
+            _ => 32,
+        },
+        None,
+    );
 }
 pub unsafe fn tick(h: HWND) {
     let visible = PET.load(Relaxed) && IsWindowVisible(h) != 0;
@@ -107,10 +131,10 @@ unsafe fn base(dc: HDC, (w, h, dpi, view, _): Key) -> Vec<u32> {
     }
     dst
 }
-fn paint(dst: &mut [u32], w: i32, h: i32, n: Option<i64>) {
+fn paint(dst: &mut [u32], w: i32, h: i32, n: Option<i64>, party: Option<f32>) {
     let custom = skin::picture();
     let (art, aw, ah, dy) = if custom.is_none() && ANIMATE.load(Relaxed) {
-        let (a, d) = motion::pose();
+        let (a, d) = party.map_or_else(motion::pose, cheer::pose);
         if a.len() == 192 * 136 * 4 {
             (a, 192, 136, d)
         } else {
@@ -156,6 +180,15 @@ pub fn invalidate() {
     CACHE.with(|c| *c.borrow_mut() = None);
 }
 pub unsafe fn compose(dc: HDC, w: i32, h: i32, dpi: i32) -> Vec<u32> {
+    let fx = FX.get().map(|(start, k)| {
+        (
+            k,
+            (start.elapsed().as_secs_f32() * 1000. / LENGTHS[k as usize] as f32).min(1.),
+        )
+    });
+    compose_frame(dc, w, h, dpi, fx)
+}
+unsafe fn compose_frame(dc: HDC, w: i32, h: i32, dpi: i32, fx: Option<(u8, f32)>) -> Vec<u32> {
     let view = smooth::readout();
     let n = view.meters.focus();
     let key = (w, h, dpi, view, LIGHT.load(Relaxed));
@@ -171,10 +204,14 @@ pub unsafe fn compose(dc: HDC, w: i32, h: i32, dpi: i32) -> Vec<u32> {
         invalidate();
         return out;
     }
-    paint(&mut out, w, h, n);
-    if let Some((start, k)) = FX.get() {
-        let t = (start.elapsed().as_secs_f32() / (LENGTHS[k as usize] as f32 / 1000.)).min(1.);
+    let party = fx.filter(|(k, t)| *k == CHEER && *t < 1.).map(|(_, t)| t);
+    paint(&mut out, w, h, n, party);
+    if let Some((k, t)) = fx {
         let d = ((DIAMETER * dpi + 48) / 96) as f32;
+        if k == CHEER {
+            cheer::draw(&mut out, w, h, d, t);
+            return out;
+        }
         let strength = (t * std::f32::consts::PI).sin().max(0.);
         let angle = t * std::f32::consts::TAU;
         let (sx, sy) = angle.sin_cos();
@@ -210,6 +247,71 @@ pub unsafe fn compose(dc: HDC, w: i32, h: i32, dpi: i32) -> Vec<u32> {
         glints::draw(&mut out, w, h, d, k, t, color);
     }
     out
+}
+#[test]
+#[ignore]
+fn full_notification_plays_once_and_honors_visibility() {
+    unsafe {
+        let pet = PET.swap(true, Relaxed);
+        let old = ANIMATE.swap(true, Relaxed);
+        let (bar, _) = create_pair().unwrap();
+        SendMessageW(bar, WM_COMMAND, 35, 0);
+        assert!(cheering());
+        let start = FX.get();
+        for kind in 0..=3 {
+            pulse(bar, kind);
+        }
+        assert_eq!(start, FX.get());
+        FX.set(Some((
+            Instant::now() - std::time::Duration::from_secs(4),
+            CHEER,
+        )));
+        tick(bar);
+        assert!(FX.get().is_none());
+        ANIMATE.store(false, Relaxed);
+        celebrate(bar);
+        assert!(!cheering());
+        ANIMATE.store(true, Relaxed);
+        ShowWindow(bar, SW_HIDE);
+        celebrate(bar);
+        assert!(!cheering());
+        DestroyWindow(bar);
+        ANIMATE.store(old, Relaxed);
+        PET.store(pet, Relaxed);
+    }
+}
+#[test]
+#[ignore]
+fn cheer_preview() {
+    use std::io::{BufWriter, Write};
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let old=DATA.lock().unwrap().replace(data::parse(serde_json::json!({
+            "rateLimits":{"secondary":{"usedPercent":0,"windowDurationMins":10080,"resetsAt":now()+3600}}
+        })).unwrap());
+        let previous_ring = RING.swap(true, Relaxed);
+        let previous_animation = ANIMATE.swap(true, Relaxed);
+        let mut file = BufWriter::new(std::fs::File::create("target/cheer.bgra").unwrap());
+        for i in 0..78 {
+            let pixels = compose_frame(dc, 176, 220, 192, Some((CHEER, i as f32 / 78.)));
+            assert_eq!(pixels.len(), 176 * 220);
+            file.write_all(
+                &pixels
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            compose_frame(dc, 176, 220, 192, Some((CHEER, 1.))),
+            compose_frame(dc, 176, 220, 192, None)
+        );
+        DeleteDC(dc);
+        RING.store(previous_ring, Relaxed);
+        ANIMATE.store(previous_animation, Relaxed);
+        *DATA.lock().unwrap() = old;
+    }
 }
 #[test]
 #[ignore]

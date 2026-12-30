@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod badge;
+mod cheer;
 mod data;
 mod desktop;
 mod dragon;
@@ -8,6 +9,7 @@ mod glints;
 mod intel;
 mod motion;
 mod overview;
+mod polling;
 mod redeem;
 mod skin;
 mod slider;
@@ -301,52 +303,47 @@ fn refresh_usage(h: HWND, force_tokens: bool) {
     if BUSY.swap(true, Relaxed) {
         return;
     }
+    let force_tokens = unsafe { polling::begin(h, force_tokens) };
     unsafe {
         dragon::pulse(h, 1);
     }
     let handle = h as usize;
     thread::spawn(move || {
         let publish = |mut new: Usage| {
-            desktop::status(true);
-            FAILED.store(false, Relaxed);
             intel::update(&mut new, true);
             let mut last = DATA.lock().unwrap();
             // A setting may have changed while the query was in flight.
             if let Some(owner) = new.profile {
                 new.cards.prefs = redeem::load(owner);
             }
-            let recovered = last.as_ref().is_some_and(|old| {
-                old.profile == new.profile
-                    && ((old.has_week && new.has_week && new.pct > old.pct)
-                        || old
-                            .short
-                            .zip(new.short)
-                            .is_some_and(|(prev, cur)| cur.pct > prev.pct))
-            });
+            let recovery = cheer::change(last.as_ref(), &new);
             *last = Some(new);
+            polling::succeeded();
             drop(last);
+            desktop::status(true);
             unsafe {
-                PostMessageW(handle as HWND, WM_APP, recovered as usize, 1);
+                PostMessageW(handle as HWND, WM_APP, recovery as usize, 1);
             }
         };
-        let result = data::read(force_tokens, publish).or_else(|| {
+        let result = data::read(force_tokens, publish).or_else(|error| {
+            if !error.retry_immediately() {
+                return Err(error);
+            }
             thread::sleep(std::time::Duration::from_secs(2));
             data::read(force_tokens, publish)
         });
-        let success = result.is_some();
-        if !success {
-            desktop::status(false);
-            intel::interrupted();
-            FAILED.store(true, Relaxed);
-        } else if let Some(tokens) = result.flatten() {
-            // BUSY serializes refreshes until both replies have been processed.
-            if let Some(current) = DATA.lock().unwrap().as_mut() {
-                intel::attach_tokens(current, tokens);
+        match result {
+            Err(error) => polling::failed(error),
+            Ok(None) => {}
+            Ok(Some(tokens)) => {
+                // BUSY serializes refreshes until both replies have been processed.
+                if let Some(current) = DATA.lock().unwrap().as_mut() {
+                    intel::attach_tokens(current, tokens);
+                }
             }
         }
-        BUSY.store(false, Relaxed);
         unsafe {
-            PostMessageW(handle as HWND, WM_APP, 0, 0);
+            PostMessageW(handle as HWND, WM_APP, 0, polling::DONE);
         }
     });
 }
@@ -455,7 +452,12 @@ impl Canvas {
         SetBkMode(self.0, TRANSPARENT as i32);
         if let Some(smooth::Readout { meters, failed }) = view {
             let pct = meters.focus().unwrap_or(0) as i32;
-            let label = meters.focus().map_or("···".into(), |n| format!("{n}%"));
+            let label = match (meters.focus(), failed) {
+                (Some(n), true) => format!("~{n}%"),
+                (Some(n), false) => format!("{n}%"),
+                (None, true) => "—".into(),
+                (None, false) => "···".into(),
+            };
             if RING.load(Relaxed) {
                 self.rect(0, 0, 60, 60, 0, 0);
                 let five = meters.five.is_some();
@@ -466,7 +468,13 @@ impl Canvas {
                     0,
                     DIAMETER / 2 - 12 + if five { 4 } else { 0 },
                     DIAMETER,
-                    if meters.dual() {
+                    if failed && meters.focus().is_some() {
+                        if pct == 100 {
+                            9
+                        } else {
+                            11
+                        }
+                    } else if meters.dual() {
                         if pct == 100 {
                             10
                         } else {
@@ -480,7 +488,7 @@ impl Canvas {
                     700,
                     0xff0000,
                     DT_CENTER,
-                    if failed { "—" } else { &label },
+                    &label,
                 );
                 return;
             }
@@ -490,11 +498,17 @@ impl Canvas {
                 0,
                 -1,
                 38,
-                if pct == 100 { 12 } else { 14 },
+                if failed {
+                    10
+                } else if pct == 100 {
+                    12
+                } else {
+                    14
+                },
                 700,
                 0xff0000,
                 DT_CENTER,
-                if failed { "—" } else { &label },
+                &label,
             );
             if meters.dual() {
                 self.text(2, 78, 18, 10, 700, 0xff0000, DT_CENTER, "5h");
@@ -508,9 +522,9 @@ impl Canvas {
         let u = lock.as_ref();
         let at = now();
         let failed = FAILED.load(Relaxed) || u.is_some_and(intel::stale);
-        let meters = u.map(|a| a.meters(at)).unwrap_or_default();
+        let meters = u.map(|a| a.display_meters(at)).unwrap_or_default();
         let pal = palette();
-        let label = if failed {
+        let label = if failed && meters.focus().is_none() {
             "—".into()
         } else {
             meters.focus().map_or("···".into(), |n| format!("{n}%"))
@@ -539,7 +553,7 @@ impl Canvas {
                 &overview::inline(a),
             );
         }
-        watch::draw(self, &pal, ay + 28);
+        watch::draw(self, &pal, ay + 28, u.and_then(|a| a.report.last_full));
         self.rect(14, 16, 7, 7, 7, accent);
         let dual = u.is_some_and(|a| a.has_week && a.short.is_some());
         let title = if dual {
@@ -549,9 +563,35 @@ impl Canvas {
         } else {
             "Codex 周额度"
         };
-        self.text(28, 7, 136, 14, 600, pal.ink, 0, title);
+        let header = match u {
+            Some(a) if failed && meters.focus().is_some() => {
+                let kind = if dual {
+                    "缓存"
+                } else if a.has_week {
+                    "周额度缓存"
+                } else {
+                    "5h 缓存"
+                };
+                format!("{kind} · {}", &local(a.updated)[6..])
+            }
+            _ => title.into(),
+        };
+        self.text(28, 7, 136, 14, 600, pal.ink, 0, &header);
         if dual {
-            self.text(145, 7, 75, 12, 400, pal.dim, DT_RIGHT, "重置倒计时");
+            self.text(
+                145,
+                7,
+                75,
+                12,
+                400,
+                pal.dim,
+                DT_RIGHT,
+                if failed {
+                    "等待刷新"
+                } else {
+                    "重置倒计时"
+                },
+            );
         } else {
             self.text(156, 7, 64, 18, 650, accent, DT_RIGHT, &label);
         }
@@ -568,7 +608,7 @@ impl Canvas {
             } else {
                 let window = a.week().or(a.short);
                 if failed {
-                    self.text(14, 40, 206, 12, 500, accent, 0, "数据已过期，右键可刷新");
+                    self.text(14, 40, 206, 12, 500, accent, 0, polling::hint());
                 } else {
                     row(
                         40,
@@ -650,10 +690,8 @@ impl Canvas {
                 0,
                 if !failed {
                     "正在读取额度…"
-                } else if data::executable().is_none() {
-                    "请先安装并登录 Codex"
                 } else {
-                    "请检查 Codex 登录状态和周额度"
+                    polling::hint()
                 },
             );
         }
@@ -846,6 +884,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             }
         }
         WM_TIMER if wp == 1 => refresh(h),
+        WM_TIMER if wp == polling::RETRY => {
+            KillTimer(bar, polling::RETRY);
+            if !open && FAILED.load(Relaxed) && !BUSY.load(Relaxed) {
+                refresh(bar);
+            }
+        }
         WM_TIMER | WM_APP => {
             if msg == WM_TIMER && wp == RESET_TIMER {
                 KillTimer(bar, RESET_TIMER);
@@ -856,6 +900,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                 }
             }
             if msg == WM_APP {
+                if lp == polling::DONE {
+                    polling::finish(bar);
+                }
                 // A later token-only reply must not cancel a pending reset retry.
                 if lp == 1 {
                     schedule_reset(bar);
@@ -869,9 +916,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                 }
             }
             overview::redraw();
-            if msg == WM_APP && wp == 1 {
-                motion::play(bar, 11);
-                dragon::pulse(bar, 2);
+            if msg == WM_APP && lp == 1 {
+                if wp == cheer::Recovery::Full as usize {
+                    dragon::celebrate(bar);
+                } else if wp == cheer::Recovery::Partial as usize {
+                    motion::play(bar, 11);
+                    dragon::pulse(bar, 2);
+                }
             }
             if !tray(bar, NIM_MODIFY) {
                 tray(bar, NIM_ADD);
@@ -897,6 +948,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
         }
         WM_RBUTTONUP => menu(bar),
         WM_COMMAND if !open && wp == 34 && lp == 0 => redeem::settings(bar),
+        WM_COMMAND if !open && wp == 35 && lp == 0 => dragon::celebrate(bar),
         WM_LBUTTONUP if open => {
             let mut r = zeroed();
             GetClientRect(h, &mut r);
@@ -907,7 +959,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             if watch::enabled() && y >= top {
                 watch::open(
                     y >= r.bottom - 27 * dpi / 96 && x < 100 * dpi / 96,
-                    y < top + 24 * dpi / 96,
+                    (y - top) * 96 / dpi.max(1),
                 );
             } else if y >= top - 28 * dpi / 96 {
                 overview::show(bar)
