@@ -2,15 +2,23 @@
 
 在 Windows 桌面边缘看 Codex 还剩多少额度。**悬停看重置倒计时，双击看用量分析**，不用反复打开用量页。
 
-[下载 Windows 1.7.0 x64 安装包](https://github.com/zaixsen/QuotaEdge/releases/download/v1.7.0/QuotaEdge-1.7.0-x64-Setup.exe) · [发布说明与校验文件](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.7.0) · [macOS 预览版](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.2.0-beta.1) · [MIT 许可](LICENSE) · [官方用量页](https://chatgpt.com/codex/settings/usage)
+[下载 Windows 1.8.0 x64 安装包](https://github.com/zaixsen/QuotaEdge/releases/download/v1.8.0/QuotaEdge-1.8.0-x64-Setup.exe) · [发布说明与校验文件](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.8.0) · [macOS 预览版](https://github.com/zaixsen/QuotaEdge/releases/tag/v1.2.0-beta.1) · [MIT 许可](LICENSE) · [官方用量页](https://chatgpt.com/codex/settings/usage)
 
 ![深浅色圆环与剩余额度，演示数据](docs/rings.png)
 
 ## 快速开始
 
 1. 在 Windows 10/11 x64 上安装并登录 Codex。安装包只包含 Quota Edge。
-2. 运行 [QuotaEdge-1.7.0-x64-Setup.exe](https://github.com/zaixsen/QuotaEdge/releases/download/v1.7.0/QuotaEdge-1.7.0-x64-Setup.exe)。安装包没有 Windows Authenticode 证书签名，可用 PowerShell 的 `Get-FileHash` 与 [SHA256SUMS.txt](https://github.com/zaixsen/QuotaEdge/releases/download/v1.7.0/SHA256SUMS.txt) 核对。
+2. 运行 [QuotaEdge-1.8.0-x64-Setup.exe](https://github.com/zaixsen/QuotaEdge/releases/download/v1.8.0/QuotaEdge-1.8.0-x64-Setup.exe)。安装包没有 Windows Authenticode 证书签名，可用 PowerShell 的 `Get-FileHash` 与 [SHA256SUMS.txt](https://github.com/zaixsen/QuotaEdge/releases/download/v1.8.0/SHA256SUMS.txt) 核对。
 3. 启动后自动读取 Codex 的用量数据，无需再输入 API Key、密码或 Cookie。右键选择「启动与更新 → 开机自启」可在登录时启动，首次安装默认关闭。
+
+## Windows 1.8.0 · Antigravity（Gemini）用量与星灵萌娘
+
+支持同时监控 **Codex（GPT）** 与 **Antigravity（Gemini）** 两套额度，右键任意悬浮球选择 **「同时开启 Gemini 监控」**（或使用 `--antigravity` 启动参数）即可并行显示两个悬浮球，系统托盘仍保持单个图标统一控制。
+
+- **官方 CLI 读取**：通过本机 Antigravity CLI（`agy usage --json`）读取 Gemini 5 小时与每周剩余额度、重置倒计时与积分，自动查找常规安装路径、MSIX 虚拟缓存目录与 `PATH`，也支持通过 `QUOTA_EDGE_AGY` 指定路径、`QUOTA_EDGE_AGY_GROUP` 指定模型组。
+- **二次元 Gemini 星灵萌娘**：内置与龙娘同规格的 72 帧（3 张 6×4 图集）互动动作，支持扇动星光翅膀、单击挥手、拖动摇摆、落地回弹、跟随鼠标转头、呼吸眨眼、思考打哈欠睡眠与 100% 满额欢呼庆祝。右键选择 **外观与动效 → 预览星灵动作** 即可一次看完。
+- **独立数据与统一托盘**：Gemini 监控使用独立配置、历史记录与智能提醒目录；双悬浮球并行时自动合并为单个系统托盘图标，单击托盘图标可同时隐藏/显示两个悬浮球。
 
 ## Windows 1.7.0 · 重置、用量和刷新
 

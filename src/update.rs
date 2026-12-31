@@ -223,14 +223,25 @@ fn attempt_path() -> PathBuf {
     })
 }
 fn installed() -> bool {
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    if executable
+        .parent()
+        .is_some_and(|directory| directory.join(".quota-edge-installed").is_file())
+    {
+        return true;
+    }
     let Some(local) = std::env::var_os("LOCALAPPDATA") else {
         return false;
     };
-    let dest = PathBuf::from(local)
+    let default = PathBuf::from(local)
         .join("Programs")
         .join("Quota Edge")
         .join("quota-edge.exe");
-    std::env::current_exe().is_ok_and(|p| p.as_os_str().eq_ignore_ascii_case(dest.as_os_str()))
+    executable
+        .as_os_str()
+        .eq_ignore_ascii_case(default.as_os_str())
 }
 fn enabled() -> bool {
     !path().join("no-autoupdate").exists()
@@ -328,16 +339,24 @@ fn launch(r: &Release, file: &PathBuf) -> Result<(), String> {
     command
         .current_dir(file.parent().ok_or("安装包路径异常。")?)
         .args(["/S", "/UPDATE"]);
+    let parent = me.parent().ok_or("无法定位程序目录。")?;
     if !installed() {
-        // NSIS requires the unquoted /D argument to come last, even with spaces.
         if me.file_name() != Some(std::ffi::OsStr::new("quota-edge.exe")) {
             return Err("便携版请保留 quota-edge.exe 文件名后再更新。".into());
         }
-        let parent = me.parent().ok_or("无法定位便携版目录。")?;
-        let mut dest = std::ffi::OsString::from("/D=");
-        dest.push(parent);
-        command.arg("/PORTABLE").raw_arg(dest);
+        command.arg("/PORTABLE");
     }
+    let storage = path();
+    if storage.parent() == Some(parent) {
+        let temp = storage.join("temp");
+        fs::create_dir_all(&temp).map_err(|_| "无法创建更新临时目录。")?;
+        command.env("TEMP", &temp).env("TMP", &temp);
+    }
+    // Pass the current installation directory even for a registered
+    // installation. NSIS expects the unquoted /D argument to come last.
+    let mut dest = std::ffi::OsString::from("/D=");
+    dest.push(parent);
+    command.raw_arg(dest);
     fs::write(attempt_path(), format!("{} {}", now(), r.hash)).map_err(|_| "无法保存更新状态。")?;
     if command.spawn().is_err() {
         let _ = fs::remove_file(attempt_path());

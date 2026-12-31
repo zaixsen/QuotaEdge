@@ -1,5 +1,5 @@
 Unicode True
-!define VERSION "1.7.0"
+!define VERSION "1.8.0"
 !include "FileFunc.nsh"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Quota Edge"
@@ -12,10 +12,15 @@ VIAddVersionKey "LegalCopyright" "Quota Edge contributors"
 Name "Quota Edge"
 OutFile "QuotaEdge-${VERSION}-x64-Setup.exe"
 RequestExecutionLevel user
-InstallDir "$LOCALAPPDATA\Programs\Quota Edge"
+!define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\QuotaEdge"
+!ifdef QE_LOCAL_INSTALL_DIR
+  InstallDir "${QE_LOCAL_INSTALL_DIR}"
+!else
+  InstallDir "$LOCALAPPDATA\Programs\Quota Edge"
+  InstallDirRegKey HKCU "${REGKEY}" "InstallLocation"
+!endif
 SetCompressor /SOLID lzma
 ShowInstDetails show
-!define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\QuotaEdge"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\quota-edge.exe"
 !define MUI_FINISHPAGE_TEXT "已安装 Quota Edge。请先安装并登录 Codex，程序会自动读取账户可用的额度。安装版默认会自动更新并重启，可在右键菜单「启动与更新」中关闭。临期自动用卡需要单独开启。"
 !insertmacro MUI_PAGE_INSTFILES
@@ -31,6 +36,9 @@ Var Stage
 Var Previous
 
 Function .onInit
+  !ifdef QE_LOCAL_INSTALL_DIR
+    StrCpy $INSTDIR "${QE_LOCAL_INSTALL_DIR}"
+  !endif
   ${IfNot} ${RunningX64}
     MessageBox MB_OK "需要 64 位 Windows。" /SD IDOK
     Abort
@@ -114,7 +122,14 @@ Section
     File "LICENSE"
     File "THIRD-PARTY-NOTICES.txt"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
-    CreateShortcut "$SMPROGRAMS\Quota Edge.lnk" "$INSTDIR\quota-edge.exe"
+    FileOpen $0 "$INSTDIR\.quota-edge-installed" w
+    FileWrite $0 "${VERSION}"
+    FileClose $0
+    ${GetRoot} "$INSTDIR" $0
+    ${GetRoot} "$LOCALAPPDATA" $1
+    StrCmp $0 $1 0 +2
+      CreateShortcut "$SMPROGRAMS\Quota Edge.lnk" "$INSTDIR\quota-edge.exe"
+    WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${REGKEY}" "DisplayName" "Quota Edge"
     WriteRegStr HKCU "${REGKEY}" "Publisher" "zaixsen"
     WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${VERSION}"
@@ -154,11 +169,15 @@ Section "Uninstall"
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Quota Edge"
   StrCmp $0 '"$INSTDIR\quota-edge.exe"' 0 +2
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Quota Edge"
-  Delete "$SMPROGRAMS\Quota Edge.lnk"
+  ${GetRoot} "$INSTDIR" $0
+  ${GetRoot} "$LOCALAPPDATA" $1
+  StrCmp $0 $1 0 +2
+    Delete "$SMPROGRAMS\Quota Edge.lnk"
   Delete "$INSTDIR\quota-edge.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
   Delete "$INSTDIR\Uninstall.exe"
+  Delete "$INSTDIR\.quota-edge-installed"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${REGKEY}"
 SectionEnd

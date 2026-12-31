@@ -370,6 +370,9 @@ impl ReadError {
         matches!(self, Self::Timeout | Self::Connection | Self::Service)
     }
     pub fn message(self) -> &'static str {
+        crate::provider::error_message(self)
+    }
+    pub(crate) fn codex_message(self) -> &'static str {
         match self {
             Self::Start => "无法启动 Codex",
             Self::Login => "请重新登录 Codex",
@@ -526,6 +529,9 @@ pub fn read(
     force_tokens: bool,
     publish: impl FnOnce(Usage),
 ) -> Result<Option<crate::intel::Tokens>, ReadError> {
+    if crate::provider::is_antigravity() {
+        return crate::provider::read_antigravity(publish);
+    }
     let mut child = connect().ok_or(ReadError::Start)?;
     let (tx, rx) = mpsc::channel();
     let (stats, extra) = mpsc::channel();

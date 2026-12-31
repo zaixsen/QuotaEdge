@@ -139,17 +139,21 @@ const POSES: &[(u8, usize)] = &[
     (70, 25),
     (73, 24),
 ];
-pub fn pose(t: f32) -> (&'static [u8], i32) {
+pub fn lift_256(t: f32) -> i32 {
     let frame = t * 78.;
-    let i = POSES.partition_point(|&(n, _)| n as f32 <= frame);
-    let id = POSES[i.saturating_sub(1)].1;
     // Offset in source pixels. The top margin is smallest on frame 70.
     let arc = |from: f32, to: f32| {
         let u = ((frame - from) / (to - from)).clamp(0., 1.);
         4. * u * (1. - u)
     };
     let lift = 6.5 * arc(7., 26.) + 8. * arc(31., 52.) + 3. * arc(54., 63.);
-    (motion::sprite(id), (256. * lift).round() as i32)
+    (256. * lift).round() as i32
+}
+pub fn pose(t: f32) -> (&'static [u8], i32) {
+    let frame = t * 78.;
+    let i = POSES.partition_point(|&(n, _)| n as f32 <= frame);
+    let id = POSES[i.saturating_sub(1)].1;
+    (motion::sprite(id), lift_256(t))
 }
 
 #[derive(Clone, Copy)]

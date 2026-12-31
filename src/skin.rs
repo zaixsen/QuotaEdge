@@ -68,7 +68,7 @@ pub fn load() {
         fs::read_to_string(path().join("tone"))
             .ok()
             .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(0)
+            .unwrap_or_else(provider::default_tone)
             .clamp(0, 2),
         Relaxed,
     );
@@ -107,7 +107,7 @@ pub unsafe fn menu(m: HMENU, pet: bool) -> Vec<String> {
         );
     };
     let ring = RING.load(Relaxed);
-    item(m, 11, pet && selected.is_none(), "龙娘圆环");
+    item(m, 11, pet && selected.is_none(), provider::pet_label());
     item(m, 9, ring && !pet, "空心圆环");
     item(m, 10, !ring, "竖向进度条");
     AppendMenuW(m, MF_SEPARATOR, 0, null());

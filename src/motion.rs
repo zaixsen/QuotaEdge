@@ -44,6 +44,10 @@ pub fn sprite(id: usize) -> &'static [u8] {
     });
     if atlas.is_empty() {
         const SIZE: usize = 192 * 136 * 4;
+        if provider::is_antigravity() {
+            static GEMINI: &[u8; 72 * SIZE] = include_bytes!("../art/gemini_poses.bin");
+            return &GEMINI[id * SIZE..(id + 1) * SIZE];
+        }
         static BUILTIN: &[u8; 72 * SIZE] = include_bytes!("../art/poses.bin");
         return &BUILTIN[id * SIZE..(id + 1) * SIZE];
     }

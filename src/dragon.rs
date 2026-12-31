@@ -109,6 +109,13 @@ pub(super) fn over(bg: u32, fg: u32) -> u32 {
     c(24) | c(16) | c(8) | c(0)
 }
 fn portrait(n: Option<i64>) -> &'static [u8] {
+    if provider::is_antigravity() {
+        return match n {
+            Some(60..) => include_bytes!("../art/gemini_joy.bin"),
+            Some(..=19) => include_bytes!("../art/gemini_rest.bin"),
+            _ => include_bytes!("../art/gemini_think.bin"),
+        };
+    }
     match n {
         Some(60..) => include_bytes!("../art/joy.bin"),
         Some(..=19) => include_bytes!("../art/rest.bin"),
@@ -354,6 +361,67 @@ fn dragon_preview() {
         }
         *DATA.lock().unwrap() = None;
         LIGHT.store(false, Relaxed);
+        DeleteDC(dc);
+    }
+}
+#[test]
+#[ignore]
+fn gemini_preview() {
+    unsafe {
+        let old_provider = provider::current();
+        provider::set(provider::Provider::Antigravity);
+        let old_tone = skin::TONE.swap(1, Relaxed);
+        let old_ring = RING.swap(true, Relaxed);
+        let old_pet = PET.swap(true, Relaxed);
+        let old_anim = ANIMATE.swap(false, Relaxed);
+        let dc = CreateCompatibleDC(null_mut());
+        let at = now();
+        let samples = [
+            ("gemini-joy", 82, Some(74), false, None),
+            ("gemini-think", 46, Some(42), false, None),
+            ("gemini-rest", 12, Some(8), false, None),
+            ("gemini-cheer", 100, Some(100), false, Some((CHEER, 0.35))),
+            ("gemini-light", 82, Some(74), true, None),
+        ];
+        for (name, week, five, light, fx) in samples {
+            *DATA.lock().unwrap() = Some(Usage {
+                profile: Some(42),
+                report: Default::default(),
+                pct: week,
+                reset: at + 3 * 86400 + 4 * 3600,
+                credits: "120".into(),
+                cards: Default::default(),
+                has_week: true,
+                short: five.map(|pct| data::Window {
+                    pct,
+                    reset: Some(at + 2 * 3600 + 18 * 60),
+                }),
+                updated: at,
+            });
+            LIGHT.store(light, Relaxed);
+            ANIMATE.store(fx.is_some(), Relaxed);
+            invalidate();
+            let v = compose_frame(dc, 176, 220, 192, fx);
+            assert_eq!(v.len(), 176 * 220);
+            std::fs::write(
+                format!("target/{name}.bgra"),
+                v.iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        let card = smooth::pixels(dc, TIP_WIDTH * 2, tip_height() * 2, 192, true);
+        std::fs::write(
+            "target/gemini-card.bgra",
+            card.iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        *DATA.lock().unwrap() = None;
+        LIGHT.store(false, Relaxed);
+        ANIMATE.store(old_anim, Relaxed);
+        PET.store(old_pet, Relaxed);
+        RING.store(old_ring, Relaxed);
+        skin::TONE.store(old_tone, Relaxed);
+        provider::set(old_provider);
         DeleteDC(dc);
     }
 }

@@ -12,7 +12,7 @@ pub fn reset_label(window: Option<Window>, at: i64) -> String {
 }
 pub fn tray_text(u: &Usage, at: i64) -> String {
     let meters = u.display_meters(at);
-    let mut label = String::from("Quota Edge");
+    let mut label = String::from(provider::full_name());
     for (title, position, pct, window) in [
         ("5 小时", "外环 · ", meters.five, u.short),
         ("本周", "内环 · ", meters.week, u.week()),

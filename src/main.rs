@@ -10,6 +10,7 @@ mod intel;
 mod motion;
 mod overview;
 mod polling;
+mod provider;
 mod redeem;
 mod skin;
 mod slider;
@@ -556,12 +557,13 @@ impl Canvas {
         watch::draw(self, &pal, ay + 28, u.and_then(|a| a.report.last_full));
         self.rect(14, 16, 7, 7, 7, accent);
         let dual = u.is_some_and(|a| a.has_week && a.short.is_some());
+        let pname = provider::name();
         let title = if dual {
-            "Codex 剩余额度"
+            format!("{pname} 剩余额度")
         } else if u.is_some_and(|a| !a.has_week) {
-            "Codex 5 小时"
+            format!("{pname} 5 小时")
         } else {
-            "Codex 周额度"
+            format!("{pname} 周额度")
         };
         let header = match u {
             Some(a) if failed && meters.focus().is_some() => {
@@ -574,7 +576,7 @@ impl Canvas {
                 };
                 format!("{kind} · {}", &local(a.updated)[6..])
             }
-            _ => title.into(),
+            _ => title,
         };
         self.text(28, 7, 136, 14, 600, pal.ink, 0, &header);
         if dual {
@@ -664,20 +666,22 @@ impl Canvas {
                     }
                 }
             }
-            let count = cards
-                .count
-                .map_or_else(|| "—".to_string(), |n| format!("{n} 张"));
-            self.rect(11, y + 5, 88, 24, 12, pal.chip);
-            self.text(
-                19,
-                y + 5,
-                98,
-                12,
-                500,
-                pal.ink,
-                0,
-                &format!("重置卡   {count}"),
-            );
+            if !provider::is_antigravity() {
+                let count = cards
+                    .count
+                    .map_or_else(|| "—".to_string(), |n| format!("{n} 张"));
+                self.rect(11, y + 5, 88, 24, 12, pal.chip);
+                self.text(
+                    19,
+                    y + 5,
+                    98,
+                    12,
+                    500,
+                    pal.ink,
+                    0,
+                    &format!("重置卡   {count}"),
+                );
+            }
             self.text(128, y + 5, 92, 12, 500, pal.link, DT_RIGHT, "打开用量页  ↗");
         } else {
             self.text(
@@ -731,14 +735,7 @@ unsafe fn dismiss_if_outside(bar: HWND, tip: HWND, pt: POINT) {
     }
 }
 unsafe fn usage_page() {
-    ShellExecuteW(
-        null_mut(),
-        w!("open"),
-        w!("https://chatgpt.com/codex/settings/usage"),
-        null(),
-        null(),
-        SW_SHOWNORMAL,
-    );
+    provider::open_usage_page();
 }
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let tip = TIP.load(Relaxed);
@@ -750,6 +747,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
                 toggle(bar)
             }
             refresh(bar);
+        }
+        n if n == provider::SYNC_VISIBILITY => {
+            desktop::set_visible(bar, wp != 0);
+        }
+        n if n == provider::SYNC_EXIT => {
+            DestroyWindow(bar);
+        }
+        n if n == provider::SYNC_TRAY => {
+            tray(bar, NIM_MODIFY);
         }
         WM_PAINT => {
             let mut ps = zeroed();
@@ -964,7 +970,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             } else if y >= top - 28 * dpi / 96 {
                 overview::show(bar)
             } else if y > top - 62 * dpi / 96 {
-                if x > r.right / 2 {
+                if x > r.right / 2 || provider::is_antigravity() {
                     usage_page()
                 } else {
                     hide_tip(bar);
@@ -976,6 +982,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
             if SESSION_NOTIFICATIONS.swap(false, Relaxed) {
                 WTSUnRegisterSessionNotification(h);
             }
+            provider::close_companion();
             overview::close();
             tray(h, NIM_DELETE);
             PostQuitMessage(0)
@@ -986,11 +993,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
 }
 unsafe fn create_pair() -> Option<(HWND, HWND)> {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    let class = if cfg!(test) {
-        w!("QuotaEdgeTest02")
-    } else {
-        w!("QuotaEdge1")
-    };
+    let class = provider::window_class();
     let previous = FindWindowW(class, null());
     if !previous.is_null() {
         PostMessageW(previous, WM_APP + 10, 0, 0);
@@ -1047,6 +1050,7 @@ unsafe fn create_pair() -> Option<(HWND, HWND)> {
     Some((h, tip))
 }
 fn main() {
+    provider::init_from_args();
     unsafe {
         sync_theme();
         load();
@@ -1058,8 +1062,11 @@ fn main() {
         );
         TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
         tray(h, NIM_ADD);
-        watch::init(h);
-        SetTimer(h, 11, 180000, None);
+        provider::notify_companion_tray();
+        if !provider::is_antigravity() {
+            watch::init(h);
+            SetTimer(h, 11, 180000, None);
+        }
         SetTimer(h, 1, 300000, None);
         dragon::sync(h);
         SetTimer(h, 7, 18000, None);

@@ -1,6 +1,7 @@
 use super::*;
 use std::{
     cell::Cell,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicI32, AtomicU32},
 };
 use windows_sys::Win32::{
@@ -18,13 +19,56 @@ static LOCK: AtomicBool = AtomicBool::new(false);
 static Y: AtomicI32 = AtomicI32::new(500);
 static X: AtomicI32 = AtomicI32::new(0);
 thread_local! {static DRAG:Cell<Option<(i32,i32,i32,i32,bool)>>=const{Cell::new(None)};}
-pub fn path() -> std::path::PathBuf {
-    if cfg!(test) {
-        return std::env::current_dir()
+pub fn path() -> PathBuf {
+    let base = if cfg!(test) {
+        std::env::current_dir()
             .unwrap()
-            .join(format!("test-config-{}", std::process::id()));
+            .join(format!("test-config-{}", std::process::id()))
+    } else {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+        storage_dir(std::env::current_exe().ok().as_deref(), &local)
+    };
+    match provider::storage_subdir() {
+        Some(sub) => base.join(sub),
+        None => base,
     }
-    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("QuotaEdge")
+}
+
+fn storage_dir(executable: Option<&Path>, local: &Path) -> PathBuf {
+    if let Some(directory) = executable.and_then(Path::parent) {
+        // Keep an installation on another drive self-contained, including
+        // settings, skin files, usage history and the update cache.
+        if directory.has_root()
+            && local.has_root()
+            && directory
+                .components()
+                .next()
+                .zip(local.components().next())
+                .is_some_and(|(program, profile)| {
+                    !program
+                        .as_os_str()
+                        .eq_ignore_ascii_case(profile.as_os_str())
+                })
+        {
+            return directory.join("data");
+        }
+    }
+    local.join("QuotaEdge")
+}
+
+#[test]
+fn storage_follows_an_installation_on_another_drive() {
+    let local = Path::new(r"C:\Users\Example\AppData\Local");
+    let elsewhere = Path::new(r"D:\Apps\Quota Edge\quota-edge.exe");
+    assert_eq!(
+        storage_dir(Some(elsewhere), local),
+        Path::new(r"D:\Apps\Quota Edge\data")
+    );
+    let same_drive = Path::new(r"c:\Apps\Quota Edge\quota-edge.exe");
+    assert_eq!(
+        storage_dir(Some(same_drive), local),
+        local.join("QuotaEdge")
+    );
 }
 pub fn status(ok: bool) {
     let _ = std::fs::create_dir_all(path());
@@ -45,6 +89,7 @@ pub fn load() {
     let shape = std::fs::read_to_string(path().join("shape")).unwrap_or_else(|_| "dragon".into());
     PET.store(shape == "dragon", Relaxed);
     RING.store(shape != "bar", Relaxed);
+    Y.store(provider::default_y(), Relaxed);
     if let Ok(s) = std::fs::read_to_string(path().join("position")) {
         let v: Vec<i32> = s
             .split_whitespace()
@@ -244,6 +289,10 @@ pub unsafe fn tray(h: HWND, op: u32) -> bool {
     if op == NIM_DELETE {
         return Shell_NotifyIconW(op, &n) != 0;
     }
+    if !provider::should_own_tray() {
+        Shell_NotifyIconW(NIM_DELETE, &n);
+        return true;
+    }
     n.uCallbackMessage = TRAY;
     n.uFlags = NIF_TIP | NIF_MESSAGE | NIF_ICON;
     let at = now();
@@ -253,7 +302,7 @@ pub unsafe fn tray(h: HWND, op: u32) -> bool {
         .filter(|u| u.display_meters(at).focus().is_some());
     let meters = u.map(|u| u.display_meters(at)).unwrap_or_default();
     let label = u.map_or_else(
-        || "Quota Edge · 等待刷新".to_string(),
+        || format!("{} · 等待刷新", provider::full_name()),
         |a| {
             if intel::stale(a) {
                 format!("缓存 {} · {}", local(a.updated), gauges::tray_text(a, at))
@@ -283,15 +332,18 @@ unsafe fn startup(toggle: bool) -> bool {
     {
         return false;
     }
-    let name = w!("Quota Edge");
+    let name = provider::startup_value_name();
     let enabled = RegQueryValueExW(key, name, null(), null_mut(), null_mut(), null_mut()) == 0;
     if toggle {
         let result = if enabled {
             RegDeleteValueW(key, name)
         } else {
-            let cmd: Vec<u16> = format!("\"{}\"\0", std::env::current_exe().unwrap().display())
-                .encode_utf16()
-                .collect();
+            let cmd: Vec<u16> = format!(
+                "{}\0",
+                provider::startup_command(&std::env::current_exe().unwrap())
+            )
+            .encode_utf16()
+            .collect();
             RegSetValueExW(
                 key,
                 name,
@@ -317,7 +369,24 @@ pub unsafe fn toggle(h: HWND) {
     redeem::dismiss_panel();
     overview::close();
     hide_tip(h);
-    if IsWindowVisible(h) != 0 {
+    let show = IsWindowVisible(h) == 0;
+    if !show {
+        ShowWindow(h, SW_HIDE);
+    } else {
+        position(h, false);
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    dragon::sync(h);
+    provider::sync_companion_visibility(show);
+}
+pub unsafe fn set_visible(h: HWND, show: bool) {
+    if (IsWindowVisible(h) != 0) == show {
+        return;
+    }
+    redeem::dismiss_panel();
+    overview::close();
+    hide_tip(h);
+    if !show {
         ShowWindow(h, SW_HIDE);
     } else {
         position(h, false);
@@ -335,6 +404,7 @@ unsafe fn build_menu(visible: bool) -> (HMENU, Vec<String>) {
     };
     AppendMenuW(m, MF_STRING, 1, w!("刷新额度"));
     AppendMenuW(m, MF_STRING, 2, w!("打开用量页"));
+    AppendMenuW(m, MF_STRING, 36, provider::companion_menu_label());
     AppendMenuW(m, MF_SEPARATOR, 0, null());
 
     let appearance = group(w!("外观与动效"));
@@ -347,7 +417,16 @@ unsafe fn build_menu(visible: bool) -> (HMENU, Vec<String>) {
         w!("开启动画"),
     );
     if motion::active() {
-        AppendMenuW(appearance, MF_STRING, 26, w!("预览龙娘动作"));
+        AppendMenuW(
+            appearance,
+            MF_STRING,
+            26,
+            if provider::is_antigravity() {
+                w!("预览星灵动作")
+            } else {
+                w!("预览龙娘动作")
+            },
+        );
     }
     if PET.load(Relaxed) && dragon::ANIMATE.load(Relaxed) {
         AppendMenuW(appearance, MF_STRING, 35, w!("预览满额庆祝"));
@@ -360,26 +439,28 @@ unsafe fn build_menu(visible: bool) -> (HMENU, Vec<String>) {
     let alerts = group(w!("用量与提醒"));
     AppendMenuW(alerts, MF_STRING, 30, w!("用量分析…"));
     AppendMenuW(alerts, flag(intel::alerts()), 31, w!("智能提醒"));
-    let auto = DATA
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|u| u.cards.prefs.enabled);
-    AppendMenuW(alerts, flag(auto), 34, w!("临期自动用卡…"));
-    AppendMenuW(alerts, MF_SEPARATOR, 0, null());
-    let tracking = watch::enabled();
-    AppendMenuW(alerts, flag(tracking), 27, w!("跟踪重置公告"));
-    AppendMenuW(
-        alerts,
-        if tracking {
-            flag(watch::notice::enabled())
-        } else {
-            MF_GRAYED
-        },
-        28,
-        w!("新消息弹窗"),
-    );
-    AppendMenuW(alerts, MF_STRING, 29, w!("预览弹窗"));
+    if !provider::is_antigravity() {
+        let auto = DATA
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|u| u.cards.prefs.enabled);
+        AppendMenuW(alerts, flag(auto), 34, w!("临期自动用卡…"));
+        AppendMenuW(alerts, MF_SEPARATOR, 0, null());
+        let tracking = watch::enabled();
+        AppendMenuW(alerts, flag(tracking), 27, w!("跟踪重置公告"));
+        AppendMenuW(
+            alerts,
+            if tracking {
+                flag(watch::notice::enabled())
+            } else {
+                MF_GRAYED
+            },
+            28,
+            w!("新消息弹窗"),
+        );
+        AppendMenuW(alerts, MF_STRING, 29, w!("预览弹窗"));
+    }
 
     AppendMenuW(alerts, MF_SEPARATOR, 0, null());
     AppendMenuW(alerts, flag(intel::history()), 32, w!("在本机记录账号用量"));
@@ -399,7 +480,7 @@ unsafe fn build_menu(visible: bool) -> (HMENU, Vec<String>) {
             w!("显示悬浮窗")
         },
     );
-    AppendMenuW(m, MF_STRING, 3, w!("退出 Quota Edge"));
+    AppendMenuW(m, MF_STRING, 3, provider::exit_menu_label());
     (m, skins)
 }
 thread_local! {static MENU_OPEN:Cell<bool>=const{Cell::new(false)};}
@@ -420,6 +501,7 @@ pub unsafe fn menu(h: HWND) {
     match id {
         1 => polling::manual(h, false),
         2 => usage_page(),
+        36 => provider::launch_companion(),
         3 => {
             DestroyWindow(h);
         }
@@ -542,12 +624,12 @@ fn grouped_menu() {
         let old_fx = dragon::ANIMATE.swap(true, Relaxed);
         for visible in [true, false] {
             let (m, skins) = build_menu(visible);
-            assert_eq!(GetMenuItemCount(m), 10); // 8 entries and 2 separators
+            assert_eq!(GetMenuItemCount(m), 11); // 9 entries and 2 separators
             let mut ids = Vec::new();
             commands(m, &mut ids);
             ids.sort_unstable();
             let mut expected: Vec<u32> = (1..=14)
-                .chain(20..=35)
+                .chain(20..=36)
                 .chain(100..100 + skins.len() as u32)
                 .collect();
             expected.sort_unstable();
@@ -562,14 +644,14 @@ fn grouped_menu() {
                     "显示悬浮窗"
                 }
             );
-            for i in 3..=6 {
+            for i in 4..=7 {
                 assert!(!GetSubMenu(m, i).is_null());
             }
-            let appearance = GetSubMenu(m, 3);
+            let appearance = GetSubMenu(m, 4);
             assert_ne!(GetMenuState(appearance, 11, MF_BYCOMMAND) & MF_CHECKED, 0);
             assert_eq!(GetMenuState(appearance, 9, MF_BYCOMMAND) & MF_CHECKED, 0);
             assert_ne!(
-                GetMenuState(GetSubMenu(m, 5), 28, MF_BYCOMMAND) & MF_GRAYED,
+                GetMenuState(GetSubMenu(m, 6), 28, MF_BYCOMMAND) & MF_GRAYED,
                 0
             );
             DestroyMenu(m);
